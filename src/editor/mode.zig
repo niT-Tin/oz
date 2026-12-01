@@ -8,6 +8,7 @@
 //!   count pending) is the line_start_bol motion, never the start of a count
 //!   ("10" is count ten, not 0+1). The same rule applies while an operator is
 //!   pending, so "d0" deletes to column 0 while "d10w" is delete 10 words.
+//!   Counts on opposite sides of an operator multiply: "2d3w" deletes 6 words.
 //! - operator pending: d/c/y wait for a motion; repeating the same key
 //!   (dd/cc/yy) is a whole-line operation (op_motion, line-wise).
 //! - motions: plain movement keys → Result.motion; f/F/t/T wait for a target
@@ -23,8 +24,8 @@
 //!   insert keymap comes back as `.action { .insert_char }`.
 //! - mode transitions: emitting an insert/visual action updates state.mode;
 //!   emitting to_normal sets mode = .normal; ':' sets mode = .command.
-//! - '.' repeat: emitting an action/op_motion result records
-//!   state.last_action / last_count (M0: emitting counts as executing).
+//! - '.' repeat: keep the last repeatable edit and its count across yanks,
+//!   navigation, and other read-only commands.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const KeyEvent = @import("key_event.zig");
@@ -90,9 +91,9 @@ pub const Result = union(enum) {
         args: Motion.Args,
         count: u32,
         exclusive_end: bool,
-        /// vim inclusive motions ($, e, ge, f, F, %): the operator target
+        /// vim inclusive motions ($, e, ge, f, F, t, %): the operator target
         /// INCLUDES the character at the target. Natural-exclusive motions
-        /// (w/b/h/l/t/^/0) stay half-open [start, target).
+        /// (w/b/h/l/T/^/0) stay half-open [start, target).
         inclusive: bool = false,
     },
     /// Operator + motion combo (d{motion}): apply operator over the range.
@@ -181,6 +182,7 @@ pub const State = struct {
     mode: Mode = .normal,
     count_digits: []const u8 = "", // pending count prefix (unparsed)
     pending_op: ?KeyEvent.ActionId = null, // d / c / y seen, awaiting motion
+    operator_count: u32 = 1, // prefix captured before d/c/y; digits now belong to the motion
     motion_args: Motion.Args = .{}, // last find/till char for ';'/',' repeat
     /// last executed action for '.' repeat
     last_action: ?KeyEvent.ActionId = null,
@@ -216,8 +218,8 @@ pub const State = struct {
     pending_leader_r: bool = false,
     pending_leader_l: bool = false,
     pending_leader_t: bool = false,
-    /// <leader>h seen (git hunk family, M3a), awaiting s/r/p
-    pending_leader_h: bool = false,
+    /// <leader>g seen (git hunk family, M3a), awaiting s/r/p
+    pending_leader_git: bool = false,
     /// <leader> tab seen (workspace family, M5), awaiting n/./r/d/x/[ /]
     pending_leader_tab: bool = false,
     /// surround sequence (ys/ds/cs) in progress
@@ -235,6 +237,14 @@ pub const State = struct {
 
     pub fn init() State {
         return .{};
+    }
+
+    /// Commit an operator to '.' after its motion produced an edit.
+    pub fn rememberOperator(self: *State, command: OpMotion) void {
+        if (command.op == .yank) return;
+        self.last_action = command.op;
+        self.last_count = command.count;
+        self.last_repeat = .{ .op = command };
     }
 };
 
@@ -277,7 +287,7 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
                     .add_char = .{
                         .motion = .left, // unused with text_object
                         .args = .{},
-                        .count = 1,
+                        .count = takeCount(state),
                         .exclusive_end = true,
                         .text_object = kind,
                     },
@@ -304,7 +314,14 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
             return .pending;
         }
         if (state.pending_op) |op| {
-            return emitTextObject(state, op, kind);
+            return emitOperator(state, .{
+                .op = op,
+                .motion = .left, // unused with a text object
+                .args = .{},
+                .count = takeCount(state),
+                .exclusive_end = true,
+                .text_object = kind,
+            });
         }
         return .pending;
     }
@@ -374,18 +391,19 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
         }
     }
 
-    // 0a3) <leader>h pending (git hunk family, M3a): hs — stage, hr — reset,
-    //     hp — preview.
-    if (state.pending_leader_h) {
-        state.pending_leader_h = false;
+    // 0a3) <leader>g pending (git hunk family, M3a): gs — stage, gr — reset,
+    //     gp — preview.
+    if (state.pending_leader_git) {
+        state.pending_leader_git = false;
         if (isEscape(key)) {
             resetPending(state);
             return .pending;
         }
         switch (key.codepoint) {
-            's' => return emitAction(state, .hunk_stage), // <leader>hs stage
-            'r' => return emitAction(state, .hunk_reset), // <leader>hr reset
-            'p' => return emitAction(state, .hunk_preview), // <leader>hp preview
+            's' => return emitAction(state, .hunk_stage), // <leader>gs stage
+            'r' => return emitAction(state, .hunk_reset), // <leader>gr reset
+            'v' => return emitAction(state, .git_review),
+            'p' => return emitAction(state, .hunk_preview), // <leader>gp preview
             else => {
                 resetPending(state);
                 return .pending;
@@ -541,8 +559,9 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
             'a' => return emitAction(state, .ai_toggle), // <leader>a AI chat
             'i' => return emitAction(state, .inline_edit), // <leader>i inline edit
             'j' => return emitAction(state, .hint_mode), // <leader>j hint mode
-            'h' => {
-                state.pending_leader_h = true; // <leader>h — git hunk family
+            'h' => return emitAction(state, .search_clear), // immediate :noh
+            'g' => {
+                state.pending_leader_git = true; // <leader>g — git hunk family
                 return .pending;
             },
             else => {
@@ -562,13 +581,11 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
         if (isPlain(key)) {
             // @@ replays the last played register (the caller resolves it)
             if (macro_action == .play_macro and key.codepoint == '@') {
-                const count = countValue(state);
-                resetCount(state);
+                const count = takeCount(state);
                 return .{ .macro = .{ .op = .play, .reg = '@', .count = count } };
             }
             if (key.codepoint >= 'a' and key.codepoint <= 'z') {
-                const count = countValue(state);
-                resetCount(state);
+                const count = takeCount(state);
                 return .{ .macro = .{
                     .op = if (macro_action == .record_macro) .record else .play,
                     .reg = @intCast(key.codepoint),
@@ -588,7 +605,8 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
             resetPending(state);
             return .pending;
         }
-        var cp = key.codepoint;
+        var cp = if (key.mods.shift) key.shifted_codepoint orelse key.codepoint else key.codepoint;
+        if (key.text) |text| cp = std.unicode.utf8Decode(text) catch cp;
         if (cp == 0 or cp > 0x10FFFF or
             (cp >= 0xD800 and cp <= 0xDFFF))
         {
@@ -703,6 +721,7 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
         // 's' after y/d/c starts a surround sequence (ys / ds / cs)
         if (key.codepoint == 's' and (op == .yank or op == .delete or op == .change)) {
             state.pending_op = null;
+            if (op != .yank) resetCount(state); // only ys takes a counted motion
             state.pending_surround = switch (op) {
                 .yank => .add_motion,
                 .delete => .delete,
@@ -713,29 +732,13 @@ fn handleNormal(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
         }
         if (KeyEvent.lookup(keymap, key)) |action| {
             if (action == op) { // dd / cc / yy → whole-line operation
-                state.pending_op = null;
-                const count = countValue(state);
-                resetCount(state);
-                state.last_action = op;
-                state.last_count = count;
-                state.last_repeat = .{
-                    .op = .{
-                        .op = op,
-                        .motion = .line_start, // linewise sentinel, see Result docs
-                        .args = .{},
-                        .count = count,
-                        .exclusive_end = false,
-                    },
-                };
-                return .{
-                    .op_motion = .{
-                        .op = op,
-                        .motion = .line_start, // linewise sentinel, see Result docs
-                        .args = .{},
-                        .count = count,
-                        .exclusive_end = false,
-                    },
-                };
+                return emitOperator(state, .{
+                    .op = op,
+                    .motion = .line_start, // linewise sentinel, see Result docs
+                    .args = .{},
+                    .count = takeCount(state),
+                    .exclusive_end = false,
+                });
             }
             switch (action) {
                 .find_char, .find_char_back, .till_char, .till_char_back => {
@@ -842,8 +845,14 @@ fn dispatchNormal(state: *State, action: KeyEvent.ActionId) Result {
             emitMotion(state, reverseFind(last.motion), .{ .ch = last.ch })
         else
             .pending,
+        .yank_to_eol => blk: {
+            if (state.mode != .normal) break :blk .pending;
+            state.pending_op = .yank;
+            break :blk emitMotion(state, .line_end, .{});
+        },
         // operators → pending until a motion arrives
         .delete, .change, .yank => blk: {
+            state.operator_count = takeCount(state);
             state.pending_op = action;
             break :blk .pending;
         },
@@ -887,7 +896,7 @@ fn dispatchNormal(state: *State, action: KeyEvent.ActionId) Result {
             state.mode = .command;
             break :blk Result{ .search_mode = .backward };
         },
-        .search_next, .search_prev => emitAction(state, action),
+        .search_next, .search_prev, .search_clear => emitAction(state, action),
         // Esc with nothing pending: swallow
         .normal_mode => blk: {
             resetPending(state);
@@ -947,6 +956,7 @@ fn dispatchNormal(state: *State, action: KeyEvent.ActionId) Result {
         .hunk_reset => emitAction(state, .hunk_reset),
         .hunk_preview => emitAction(state, .hunk_preview),
         .blame_toggle => emitAction(state, .blame_toggle),
+        .git_review => emitAction(state, .git_review),
         .git_lazygit => emitAction(state, .git_lazygit),
         .term_float => emitAction(state, .term_float),
         .term_bottom => emitAction(state, .term_bottom),
@@ -1040,6 +1050,7 @@ fn handleVisual(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
     // d/c/y act directly on the selection (vim: no motion needed after them)
     if (state.pending_op == null) {
         if (KeyEvent.lookup(keymap, key)) |action| {
+            if (action == .delete_char) return emitAction(state, .delete);
             if (action == .delete or action == .change or action == .yank) {
                 return emitAction(state, action);
             }
@@ -1062,30 +1073,18 @@ fn handleCommand(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result 
 // ---- helpers ----
 
 fn emitMotion(state: *State, motion: Motion.Motion, args: Motion.Args) Result {
-    const count = countValue(state);
+    const count = takeCount(state);
     const exclusive_end = !isLinewise(motion);
     const inclusive = isInclusive(motion);
-    resetCount(state);
     if (state.pending_op) |op| {
-        state.pending_op = null;
-        state.last_action = op; // d{motion} is repeatable via '.'
-        state.last_count = count;
-        state.last_repeat = .{ .op = .{
+        return emitOperator(state, .{
             .op = op,
             .motion = motion,
             .args = args,
             .count = count,
             .exclusive_end = exclusive_end,
             .inclusive = inclusive,
-        } };
-        return .{ .op_motion = .{
-            .op = op,
-            .motion = motion,
-            .args = args,
-            .count = count,
-            .exclusive_end = exclusive_end,
-            .inclusive = inclusive,
-        } };
+        });
     }
     return .{ .motion = .{
         .motion = motion,
@@ -1097,8 +1096,9 @@ fn emitMotion(state: *State, motion: Motion.Motion, args: Motion.Args) Result {
 }
 
 /// vim motions whose operator range INCLUDES the character at the target
-/// (d$ keeps the last char, de keeps the word end, dfx keeps x, d% keeps
-/// the matching bracket). All others are naturally exclusive (half-open).
+/// (d$ keeps the last char, de keeps the word end, dfx keeps x, dt_ keeps
+/// the char before _, d% keeps the matching bracket). All others are
+/// naturally exclusive (half-open; backward T is exclusive too).
 fn isInclusive(motion: Motion.Motion) bool {
     return switch (motion) {
         .word_next_end, // e
@@ -1108,40 +1108,18 @@ fn isInclusive(motion: Motion.Motion) bool {
         .line_end, // $
         .find, // f
         .find_back, // F
+        .till, // t (the landing character IS the last deleted/yanked byte;
+        //        dt_ on "stdout_buffer" leaves "std_buffer"). Backward T
+        //        stays exclusive: dT_ on "abc_def" leaves "abc_f".
         .match_pair, // %
         => true,
         else => false,
     };
 }
 
-/// Operator + text object (diw / ci( / yaw …). The caller resolves the
-/// object's range at the cursor.
-fn emitTextObject(state: *State, op: KeyEvent.ActionId, kind: TextObject.Kind) Result {
-    const count = countValue(state);
-    resetCount(state);
+fn emitOperator(state: *State, command: OpMotion) Result {
     state.pending_op = null;
-    state.last_action = op;
-    state.last_count = count;
-    state.last_repeat = .{
-        .op = .{
-            .op = op,
-            .motion = .left, // unused when text_object is set
-            .args = .{},
-            .count = count,
-            .exclusive_end = true,
-            .text_object = kind,
-        },
-    };
-    return .{
-        .op_motion = .{
-            .op = op,
-            .motion = .left, // unused when text_object is set
-            .args = .{},
-            .count = count,
-            .exclusive_end = true,
-            .text_object = kind,
-        },
-    };
+    return .{ .op_motion = command };
 }
 
 /// Map a text-object target character (after 'i' or 'a') to a Kind.
@@ -1161,20 +1139,41 @@ fn textObjectKind(inner: u8, ch: u8) ?TextObject.Kind {
 }
 
 fn emitAction(state: *State, action: KeyEvent.ActionId) Result {
-    const count = countValue(state);
-    resetCount(state);
-    // '.' repeat snapshot (M0: emitting counts as executing). Undo/redo and
-    // '.' itself are not repeatable via '.', mirroring vim; insert_char is
-    // per-key, not a top-level command; the zz/zt/zb scrolls and the
-    // za/zo/zc/zR/zM fold commands are view/buffer state (no edit), so '.'
-    // must not replay them either.
+    const count = takeCount(state);
+    // Only top-level edits replace the dot snapshot. In particular, entering
+    // Visual mode and yanking a selection must preserve the previous change.
     switch (action) {
-        .undo, .redo, .repeat_last, .normal_mode, .insert_char, .scroll_cursor_center, .scroll_cursor_top, .scroll_cursor_bottom, .fold_toggle, .fold_open, .fold_close, .fold_open_all, .fold_close_all, .term_float, .term_bottom, .term_right, .ai_toggle, .hint_mode, .workspace_new, .workspace_pick, .workspace_rename, .workspace_delete, .workspace_kill_session, .workspace_prev, .workspace_next => {},
-        else => {
+        .insert_mode,
+        .insert_before,
+        .insert_line_after,
+        .insert_line_before,
+        .append,
+        .append_end,
+        .delete,
+        .change,
+        .delete_char,
+        .delete_char_before,
+        .delete_to_eol,
+        .change_to_eol,
+        .change_line,
+        .replace_char,
+        .toggle_case,
+        .join_lines,
+        .indent_line,
+        .dedent_line,
+        .paste,
+        .paste_before,
+        .toggle_comment_line,
+        .increment,
+        .decrement,
+        .increment_visual,
+        .decrement_visual,
+        => {
             state.last_action = action;
             state.last_count = count;
             state.last_repeat = .{ .action = .{ .action = action, .count = count } };
         },
+        else => {},
     }
     return .{ .action = .{ .action = action, .count = count } };
 }
@@ -1280,24 +1279,27 @@ fn pushCountDigit(state: *State, digit: u8) void {
 fn resetCount(state: *State) void {
     state.count_len = 0;
     state.count_digits = "";
+    state.operator_count = 1;
 }
 
-fn countValue(state: *const State) u32 {
+fn takeCount(state: *State) u32 {
     var v: u32 = 0;
     for (state.count_digits) |d| {
         v = v * 10 + (d - '0');
     }
-    return if (v == 0) 1 else v;
+    const count = @min(state.operator_count *| @max(v, 1), 999_999_999);
+    resetCount(state);
+    return count;
 }
 /// True while a `<leader>` sequence is awaiting its next key (including the
-/// `s`/`b`/`r`/`l`/`t`/`h`/TAB sub-families). Key routers that run BEFORE the
+/// `s`/`b`/`r`/`l`/`t`/`g`/TAB sub-families). Key routers that run BEFORE the
 /// mode state machine (the file tree) must let the sequence finish instead of
 /// consuming its tail — otherwise `<leader>j` from the tree would move the
 /// tree selection and leave a dangling leader prefix.
 pub fn leaderPending(state: *const State) bool {
     return state.pending_leader or state.pending_leader_s or state.pending_leader_b or
         state.pending_leader_r or state.pending_leader_l or state.pending_leader_t or
-        state.pending_leader_h or state.pending_leader_tab;
+        state.pending_leader_git or state.pending_leader_tab;
 }
 
 /// True when no count/operator/prefix sequence is pending — the next key
@@ -1311,7 +1313,7 @@ pub fn idle(state: *const State) bool {
         state.pending_text_object == null and !state.pending_leader and
         !state.pending_leader_s and !state.pending_leader_b and
         !state.pending_leader_r and !state.pending_leader_l and
-        !state.pending_leader_t and !state.pending_leader_h and
+        !state.pending_leader_t and !state.pending_leader_git and
         !state.pending_leader_tab and state.pending_surround == null and
         !state.pending_gc and state.pending_align == null and
         state.pending_macro == null and state.count_len == 0;
@@ -1329,7 +1331,7 @@ fn resetPending(state: *State) void {
     state.pending_leader_r = false;
     state.pending_leader_l = false;
     state.pending_leader_t = false;
-    state.pending_leader_h = false;
+    state.pending_leader_git = false;
     state.pending_leader_tab = false;
     state.pending_surround = null;
     state.pending_align = null;
@@ -1364,8 +1366,7 @@ fn handleAlign(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
             }
             if (KeyEvent.lookup(keymap, key)) |action| {
                 if (actionToMotion(action)) |m| {
-                    const count = countValue(state);
-                    resetCount(state);
+                    const count = takeCount(state);
                     state.pending_align = .{ .char = .{ .motion = m, .args = .{}, .count = count } };
                     return .pending;
                 }
@@ -1435,8 +1436,7 @@ fn handleSurround(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result
             }
             if (KeyEvent.lookup(keymap, key)) |action| {
                 if (actionToMotion(action)) |m| {
-                    const count = countValue(state);
-                    resetCount(state);
+                    const count = takeCount(state);
                     state.pending_surround = .{ .add_char = .{
                         .motion = m,
                         .args = .{},
@@ -1521,6 +1521,63 @@ test "3dw → op_motion(delete, word_next, count 3)" {
     try testing.expectEqual(Motion.Motion.word_next, r.op_motion.motion);
     try testing.expectEqual(@as(u32, 3), r.op_motion.count);
     try testing.expect(r.op_motion.exclusive_end); // charwise
+}
+
+test "operator parsing: multiply separate counts, including find, zero and text objects" {
+    const cases = [_]struct { keys: []const u8, count: u32 }{
+        .{ .keys = "2d3d", .count = 6 },
+        .{ .keys = "2d3w", .count = 6 },
+        .{ .keys = "12c10w", .count = 120 },
+        .{ .keys = "2y3iw", .count = 6 },
+        .{ .keys = "2d3fx", .count = 6 },
+        .{ .keys = "2d0", .count = 2 },
+        .{ .keys = "999999999d999999999d", .count = 999_999_999 },
+    };
+    for (cases) |case| {
+        var s = State.init();
+        var r: Result = .pending;
+        for (case.keys) |key| r = handle(&s, press(key), Keymaps.normal);
+        try testing.expectEqual(.op_motion, tag(r));
+        try testing.expectEqual(case.count, r.op_motion.count);
+        if (std.mem.endsWith(u8, case.keys, "0"))
+            try testing.expectEqual(Motion.Motion.line_start_bol, r.op_motion.motion);
+        try testing.expectEqual(@as(?Repeat, null), s.last_repeat);
+        try testing.expectEqual(@as(u32, 1), handle(&s, press('j'), Keymaps.normal).motion.count);
+    }
+    var cancelled = State.init();
+    for ("12d3") |key| _ = handle(&cancelled, press(key), Keymaps.normal);
+    _ = handle(&cancelled, esc(), Keymaps.normal);
+    try testing.expectEqual(@as(u32, 1), handle(&cancelled, press('j'), Keymaps.normal).motion.count);
+}
+
+test "operator parsing: yanks preserve the previous repeat in normal and visual modes" {
+    for ([_][]const u8{ "yy", "yw", "y2iw", "vly", "Vjy" }) |keys| {
+        var s = State.init();
+        for ("2d") |key| _ = handle(&s, press(key), Keymaps.normal);
+        s.rememberOperator(handle(&s, press('d'), Keymaps.normal).op_motion);
+        const previous = s.last_repeat.?;
+        var result: Result = .pending;
+        for (keys) |key| result = handle(&s, press(key), Keymaps.normal);
+        const op = switch (result) {
+            .op_motion => |m| blk: {
+                s.rememberOperator(m);
+                break :blk m.op;
+            },
+            .action => |a| a.action,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(KeyEvent.ActionId.yank, op);
+        try testing.expectEqualDeep(previous, s.last_repeat.?);
+    }
+
+    var s = State.init();
+    for ("2d") |key| _ = handle(&s, press(key), Keymaps.normal);
+    s.rememberOperator(handle(&s, press('d'), Keymaps.normal).op_motion);
+    const previous = s.last_repeat.?;
+    // Searching, inspecting the symbol and clearing highlights also leave
+    // the editing command available, even across several read-only actions.
+    for ("nK h") |key| _ = handle(&s, press(key), Keymaps.normal);
+    try testing.expectEqualDeep(previous, s.last_repeat.?);
 }
 
 test "dd/yy → line-wise op_motion" {
@@ -1776,6 +1833,35 @@ test "f + x → motion find with args.ch='x'; ;/, repeat via last" {
     try testing.expectEqual(@as(u8, 'x'), r3.motion.args.ch);
 }
 
+test "dt/ct: forward till is inclusive for operators; T stays exclusive" {
+    // The range layer uses `inclusive` to include the landing character.
+    // Forward t lands on the char before the target and vim includes it
+    // (dt_ on "stdout_buffer" leaves "std_buffer"); backward T excludes
+    // the char after the target (dT_ on "abc_def" leaves "abc_f").
+    var s = State.init();
+    _ = handle(&s, press('d'), Keymaps.normal);
+    _ = handle(&s, press('t'), Keymaps.normal);
+    const r = handle(&s, press('_'), Keymaps.normal);
+    try testing.expectEqual(.op_motion, tag(r));
+    try testing.expectEqual(Motion.Motion.till, r.op_motion.motion);
+    try testing.expect(r.op_motion.inclusive);
+
+    var s2 = State.init();
+    _ = handle(&s2, press('d'), Keymaps.normal);
+    _ = handle(&s2, press('T'), Keymaps.normal);
+    const r2 = handle(&s2, press('_'), Keymaps.normal);
+    try testing.expectEqual(.op_motion, tag(r2));
+    try testing.expectEqual(Motion.Motion.till_back, r2.op_motion.motion);
+    try testing.expect(!r2.op_motion.inclusive);
+
+    // find f/F remain inclusive (they always were): dfx keeps x.
+    var s3 = State.init();
+    _ = handle(&s3, press('d'), Keymaps.normal);
+    _ = handle(&s3, press('f'), Keymaps.normal);
+    const r3 = handle(&s3, press('x'), Keymaps.normal);
+    try testing.expect(r3.op_motion.inclusive);
+}
+
 test "dfx: operator + find motion" {
     var s = State.init();
     _ = handle(&s, press('d'), Keymaps.normal);
@@ -1918,6 +2004,8 @@ test "'.' repeat snapshot: operator+motion records the full combo" {
     try testing.expectEqual(.pending, tag(r1));
     const r2 = handle(&s, press('w'), Keymaps.normal);
     try testing.expectEqual(.op_motion, tag(r2));
+    try testing.expectEqual(@as(?Repeat, null), s.last_repeat);
+    s.rememberOperator(r2.op_motion);
     try testing.expectEqual(@as(std.meta.Tag(Repeat), .op), std.meta.activeTag(s.last_repeat.?));
     const rep = s.last_repeat.?.op;
     try testing.expectEqual(KeyEvent.ActionId.delete, rep.op);
@@ -1930,6 +2018,7 @@ test "'.' repeat snapshot: operator+motion records the full combo" {
     _ = handle(&s2, press('d'), Keymaps.normal);
     const r3 = handle(&s2, press('d'), Keymaps.normal);
     try testing.expectEqual(.op_motion, tag(r3));
+    s2.rememberOperator(r3.op_motion);
     try testing.expectEqual(@as(std.meta.Tag(Repeat), .op), std.meta.activeTag(s2.last_repeat.?));
     try testing.expectEqual(Motion.Motion.line_start, s2.last_repeat.?.op.motion);
     try testing.expect(!s2.last_repeat.?.op.exclusive_end);
@@ -1940,6 +2029,7 @@ test "'.' repeat snapshot: operator+motion records the full combo" {
     _ = handle(&s3, press('i'), Keymaps.normal);
     const r4 = handle(&s3, press('('), Keymaps.normal);
     try testing.expectEqual(.op_motion, tag(r4));
+    s3.rememberOperator(r4.op_motion);
     try testing.expectEqual(@as(std.meta.Tag(Repeat), .op), std.meta.activeTag(s3.last_repeat.?));
     try testing.expectEqual(TextObject.Kind.inner_paren, s3.last_repeat.?.op.text_object.?);
 }
@@ -2333,4 +2423,26 @@ test "macro: q as an operator argument does not arm the register sequence" {
     // while a sequence is pending (f awaiting its target), not idle
     _ = handle(&s, press('f'), Keymaps.normal);
     try testing.expect(!idle(&s));
+}
+
+test "search keys: Space-h completes immediately and Git actions moved to Space-g" {
+    const t = std.testing;
+    var state = State{};
+    try t.expect(handle(&state, .{ .codepoint = ' ' }, Keymaps.normal) == .pending);
+    const clear = handle(&state, .{ .codepoint = 'h' }, Keymaps.normal);
+    try t.expectEqual(KeyEvent.ActionId.search_clear, clear.action.action);
+    try t.expect(idle(&state));
+    const move = handle(&state, .{ .codepoint = 'j' }, Keymaps.normal);
+    try t.expectEqual(Motion.Motion.down, move.motion.motion);
+    for ([_]u8{ 's', 'r', 'p', 'v' }, [_]KeyEvent.ActionId{ .hunk_stage, .hunk_reset, .hunk_preview, .git_review }) |tail, action| {
+        _ = handle(&state, .{ .codepoint = ' ' }, Keymaps.normal);
+        _ = handle(&state, .{ .codepoint = 'g' }, Keymaps.normal);
+        try t.expect(leaderPending(&state));
+        try t.expectEqual(action, handle(&state, .{ .codepoint = tail }, Keymaps.normal).action.action);
+        try t.expect(idle(&state));
+    }
+    _ = handle(&state, .{ .codepoint = ' ' }, Keymaps.normal);
+    _ = handle(&state, .{ .codepoint = 'g' }, Keymaps.normal);
+    _ = handle(&state, .{ .codepoint = vaxis.Key.escape }, Keymaps.normal);
+    try t.expect(idle(&state));
 }

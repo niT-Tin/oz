@@ -102,7 +102,7 @@ pub fn applyBlockOp(self: *App, op: editor.KeyEvent.ActionId) !void {
                 const start = self.charBoundaryForward(pt, ls + rect.left, line_end);
                 const end = @min(self.charBoundaryForward(pt, ls + rect.right + 1, line_end), line_end);
                 if (end <= start) continue;
-                try self.cur().history.record(pt, start, end - start, "");
+                try self.recordEdit(start, end - start, "");
             }
             self.cur().history.endGroup();
             self.markDirty();
@@ -175,6 +175,8 @@ pub fn placeBlockCursors(self: *App, rect: BlockRect, append: bool) !void {
 /// cursor (one history.record per cursor, right-to-left so the earlier
 /// positions stay valid) and the whole session lives in one undo group.
 pub fn handleMcInsertKey(self: *App, key: vaxis.Key) !void {
+    const prev_insert_key = self.prev_insert_key;
+    self.prev_insert_key = null;
     // Arrow keys move the main cursor without leaving insert.
     if (key.codepoint == vaxis.Key.left or key.codepoint == vaxis.Key.right or
         key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down)
@@ -196,10 +198,8 @@ pub fn handleMcInsertKey(self: *App, key: vaxis.Key) !void {
         return;
     }
     // jk → drop the just-typed 'j' at every cursor, then exit
-    if (self.prev_insert_key) |p| {
-        if (p.codepoint == 'j' and key.codepoint == 'k' and
-            !key.mods.ctrl and !key.mods.alt and !key.mods.super)
-        {
+    if (prev_insert_key) |p| {
+        if (p.codepoint == 'j' and @import("input.zig").isInsertChordChar(key, 'k')) {
             var deleted_any = false;
             var i = self.mc.cursors.items.len;
             while (i > 0) {
@@ -207,7 +207,7 @@ pub fn handleMcInsertKey(self: *App, key: vaxis.Key) !void {
                 const pos = self.mc.cursors.items[i];
                 if (pos > 0 and self.cur().pt.byteAt(pos - 1) == 'j') {
                     deleted_any = true;
-                    try self.cur().history.record(&self.cur().pt, pos - 1, 1, "");
+                    try self.recordEdit(pos - 1, 1, "");
                     // the deletion shifts every cursor at/after it back
                     for (self.mc.cursors.items[i..]) |*c| c.* -= 1;
                 }
@@ -236,9 +236,9 @@ pub fn handleMcInsertKey(self: *App, key: vaxis.Key) !void {
         try self.mcDeleteWordBefore();
         return;
     }
-    self.prev_insert_key = key;
     if (key.text) |text| {
         try self.mcInsertText(text);
+        if (@import("input.zig").isInsertChordChar(key, 'j')) self.prev_insert_key = .{ .codepoint = 'j' };
     }
 }
 
@@ -256,7 +256,7 @@ pub fn mcInsertText(self: *App, text: []const u8) !void {
     while (i > 0) {
         i -= 1;
         const pos = self.mc.cursors.items[i];
-        try self.cur().history.record(&self.cur().pt, pos, 0, text);
+        try self.recordEdit(pos, 0, text);
         for (self.mc.cursors.items[i..]) |*c| c.* += tlen;
     }
     self.mcSyncCursor();
@@ -279,7 +279,7 @@ pub fn mcBackspace(self: *App) !void {
         if (pos == 0) continue;
         const start = buffer.ops.prevCharStart(&self.cur().pt, pos);
         const del = pos - start;
-        try self.cur().history.record(&self.cur().pt, start, del, "");
+        try self.recordEdit(start, del, "");
         var j: usize = 0;
         while (j < self.mc.cursors.items.len) : (j += 1) {
             const c = self.mc.cursors.items[j];
@@ -311,7 +311,7 @@ pub fn mcDeleteWordBefore(self: *App) !void {
         const start = buffer.ops.wordStartBefore(&self.cur().pt, pos);
         if (start == pos) continue;
         const del = pos - start;
-        try self.cur().history.record(&self.cur().pt, start, del, "");
+        try self.recordEdit(start, del, "");
         var j: usize = 0;
         while (j < self.mc.cursors.items.len) : (j += 1) {
             const c = self.mc.cursors.items[j];
@@ -332,6 +332,8 @@ pub fn exitMcInsert(self: *App) void {
     self.insert_session +%= 1;
     self.invalidatePassiveHints();
     self.mcSyncCursor();
+    // Same insertion-point -> Normal-character conversion as exitInsert.
+    editor.Motion.apply(&self.cur().pt, .left, .{}, self.curCursor(), 1);
     self.mc.clear();
     self.mc_active = false;
     self.state.mode = .normal;

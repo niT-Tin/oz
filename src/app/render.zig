@@ -18,17 +18,20 @@ const term = @import("../term.zig");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const nav_tabs = @import("navigator.zig");
+const gutter_model = @import("gutter.zig");
 const note_store = @import("note_store.zig");
 const autil = @import("util.zig");
 const chrome = @import("chrome.zig");
 const statusline = @import("statusline.zig");
 const completion = @import("completion.zig");
 const completion_layout = @import("completion_layout.zig");
+const hover_layout = @import("hover_layout.zig");
 const server_config = @import("../lsp/server_config.zig");
 const tabstrip = @import("tabstrip.zig");
 const animation = @import("animation.zig");
 const git_job = @import("git_job.zig");
 const markdown = @import("markdown.zig");
+const table_cell_ui = @import("table_cell_ui.zig");
 const wrap = @import("wrap.zig");
 
 const tab_width = app_mod.tab_width;
@@ -53,70 +56,22 @@ pub const filetree_width: u32 = nav_tabs.panel_width;
 /// Blank column between the navigator's right border and editor content.
 pub const filetree_gutter: u32 = nav_tabs.gutter;
 
-/// Tab-label layers: one per column-overlap layer of the pane layout.
-/// Panes whose column spans overlap (horizontal splits stack full-width
-/// panes) draw their tabs on separate rows so tabs never overwrite each
-/// other; vertical splits share a row (their spans are disjoint). Column
-/// spans don't depend on the split heights, so a nominal content height is
-/// enough here.
-pub fn tabLayerCount(self: *App, a: std.mem.Allocator) u32 {
-    if (self.windows.items.len <= 1) return 1;
-    const height: u32 = self.vx.window().height;
-    const fixed = status_row_count + self.frameTopInset() + self.frameBottomInset();
-    if (height <= fixed + 1) return 1;
-    const layout = self.layoutWindows(a, 1, height - fixed - 1, self.contentCol(), self.editorAreaWidth()) catch return 1;
-    const leaves = layout.leaves;
-    // greedy interval coloring: assign each pane to the lowest layer
-    // whose rightmost pane ends at or before this pane's column start
-    var order: std.ArrayList(usize) = .empty;
-    defer order.deinit(a);
-    for (0..leaves.len) |i| order.append(a, i) catch return 1;
-    std.mem.sort(usize, order.items, TabSort{ .leaves = leaves }, TabSort.lt);
-    var layer_end: std.ArrayList(u32) = .empty;
-    defer layer_end.deinit(a);
-    var layers: u32 = 0;
-    for (order.items) |oi| {
-        const lr = leaves[oi];
-        var li: usize = 0;
-        while (li < layers and layer_end.items[li] > lr.col) li += 1;
-        if (li == layers) {
-            layer_end.append(a, lr.col + lr.width) catch return 1;
-            layers += 1;
-        } else {
-            layer_end.items[li] = lr.col + lr.width;
-        }
-    }
-    return @max(layers, 1);
-}
-
-/// Rows owned by the buffer strip: one label layer per pane-column layer
-/// plus ONE shared editor context row. Content starts below both. The bar
-/// never consumes the content or status band: at a pathologically short
-/// height it clamps to the rows that exist.
+/// There is no global header stack. layoutWindows reserves each pane's
+/// own single label row, and all cursor/mouse/popup users receive its body.
 pub fn tabBarRows(self: *App, a: std.mem.Allocator) u32 {
-    const height: u32 = self.vx.window().height;
-    const fixed = status_row_count + self.frameTopInset() + self.frameBottomInset();
-    if (height <= fixed) return 1;
-    const max_bar = height - fixed;
-    return @min(self.tabLayerCount(a) + 1, max_bar);
+    _ = self;
+    _ = a;
+    return 0;
 }
 
-/// Sort panes by column for tab streaming: left to right, wider first
-/// when spans start at the same column (stable per pane index).
-pub const TabSort = struct {
-    leaves: []LeafRect,
-    fn lt(ctx: TabSort, x: usize, y: usize) bool {
-        const ax = ctx.leaves[x];
-        const ay = ctx.leaves[y];
-        if (ax.col != ay.col) return ax.col < ay.col;
-        return ax.width > ay.width;
-    }
-};
-
-/// Row where the editor content starts (below the tab bar and, in the #10
-/// demo, below the frame's top border).
+/// Start of workspace surfaces below any global chrome.
 pub fn contentTop(self: *App, a: std.mem.Allocator) u32 {
-    return self.tabBarRows(a) + self.frameTopInset();
+    return self.tabBarRows(a);
+}
+
+/// The frame only insets the editor and its pane headers.
+pub fn editorContentTop(self: *App, a: std.mem.Allocator) u32 {
+    return self.contentTop(a) + self.frameInset();
 }
 
 /// Rows the editor panes may use: everything above the status band minus the
@@ -124,9 +79,9 @@ pub fn contentTop(self: *App, a: std.mem.Allocator) u32 {
 /// layout/layout-dependent motion (H/M/L, zz/zt/zb, mouse pane targets) uses.
 pub fn editorContentRows(self: *App, a: std.mem.Allocator) u32 {
     const height: u32 = self.vx.window().height;
-    const reserve = status_row_count + self.frameBottomInset();
+    const reserve = status_row_count + self.frameInset();
     if (height <= reserve) return 0;
-    return height - reserve -| self.contentTop(a);
+    return height - reserve -| self.editorContentTop(a);
 }
 
 pub fn navigatorMode(self: *App) nav_tabs.Mode {
@@ -136,7 +91,7 @@ pub fn navigatorMode(self: *App) nav_tabs.Mode {
 
 pub fn contentCol(self: *App) u32 {
     // Agent-focus deliberately keeps the 7-cell icon rail at every width.
-    return nav_tabs.editorColForMode(self.filetree_active, self.navigatorMode()) + self.frameSideInset();
+    return nav_tabs.editorColForMode(self.filetree_active, self.navigatorMode()) + self.frameInset();
 }
 
 /// Width of the editor's usable area after the navigator takes its column
@@ -144,11 +99,10 @@ pub fn contentCol(self: *App) u32 {
 /// which is the full span from column 0 to the rail) or a navigator-open
 /// pane would wrap text underneath the navigator/rail.
 pub fn editorAreaWidth(self: *App) u32 {
-    return self.aiEditorWidth() -| self.contentCol() -| self.frameSideInset();
+    return self.aiEditorWidth() -| self.contentCol() -| self.frameInset();
 }
 
-/// First row of the navigator's real content (below brand, workspace, tabs
-/// and the closing rule) in full/peek mode.
+/// First navigator body row below its single mode strip.
 pub fn navigatorBodyTop(self: *App, a: std.mem.Allocator) u32 {
     return self.contentTop(a) + nav_tabs.full_header_rows;
 }
@@ -159,16 +113,18 @@ pub fn navigatorPeekActive(self: *App) bool {
         self.navigatorMode() == .compact;
 }
 
-/// Width of the relative-line-number gutter in cells: digits of the
-/// largest possible relative number (≤ the file's line count, since a
-/// relative number is a line offset) + one trailing space. Adaptive —
-/// narrow for small files (vim's relativenumber fits the digits).
+/// Adaptive numbers plus independent number/sign and sign/source padding.
+/// Every geometry consumer (render, wrap, mouse, cursor and popups) uses this.
 pub fn gutterWidth(self: *const App, line_count: u32) u32 {
     _ = self;
-    var digits: u32 = 1;
-    var n: u32 = line_count;
-    while (n >= 10) : (n /= 10) digits += 1;
-    return digits + 1;
+    return gutter_model.forLineCount(line_count).width;
+}
+
+/// Pane-aware width for every source-coordinate consumer. The nominal API
+/// above remains available to callers that only need the full layout.
+pub fn gutterWidthFor(self: *const App, line_count: u32, pane_width: u32) u32 {
+    _ = self;
+    return gutter_model.forPane(line_count, pane_width).width;
 }
 
 /// Display column (in cells) of `byte_pos` within `line`. vaxis renders a
@@ -260,8 +216,8 @@ pub fn screenCellCol(self: *App, win: vaxis.Window, line: u32, byte_pos: u32) u3
     const ls = self.cur().pt.lineStart(line);
     const in_line = if (byte_pos >= ls) byte_pos - ls else 0;
     if (!self.inlay_stale and self.inlay_buf == self.current) {
-        for (self.inlay_hints.items) |hint| {
-            if (hint.line == line and hint.character <= in_line) {
+        for (self.lineHints(line)) |hint| {
+            if (hint.character <= in_line) {
                 col += self.textWidth(win, hint.label);
             }
         }
@@ -390,17 +346,38 @@ fn addWrappedText(layout: *wrap.Layout, win: vaxis.Window, text: []const u8) voi
     }
 }
 const LineWrap = struct { cursor: wrap.Pos, rows: u32 };
+
+// Printable ASCII has exactly one cell per byte. Inspect complete lines so a
+// combining mark in the next piece always selects the grapheme-aware path.
+fn plainAscii(pt: *const buffer.PieceTable, start: u32, end: u32) bool {
+    var pos = start;
+    while (pos < end) {
+        const piece = pt.bytesAt(pos);
+        const bytes = piece[0..@min(end - pos, piece.len)];
+        for (bytes) |b| if (!std.ascii.isPrint(b)) return false;
+        pos += @intCast(bytes.len);
+    }
+    return true;
+}
+
 fn lineWrap(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line: u32, width: u32, target: ?u32) LineWrap {
     const ls = buf.pt.lineStart(line);
     const end = ls + buf.pt.lineTextLen(line);
     var layout = wrap.Layout{ .width = @max(width, 1) };
     var result: ?wrap.Pos = null;
     var hint_i: usize = 0;
-    const hints = if (!self.inlay_stale and self.inlay_buf == buf_index) self.inlay_hints.items else &.{};
-    while (hint_i < hints.len and hints[hint_i].line < line) hint_i += 1;
+    const hints = if (!self.inlay_stale and self.inlay_buf == buf_index) self.lineHints(line) else &.{};
+    const insert_eol = self.state.mode == .insert and buf_index == self.current and self.curCursor().* == end;
+    if (hints.len == 0 and foldAt(buf, line) == null and plainAscii(&buf.pt, ls, end)) {
+        const col = @min(target orelse end, end) -| ls;
+        const cw = layout.width;
+        const cursor = wrap.Pos{ .row = col / cw, .col = col % cw };
+        const text_rows = (end - ls -| 1) / cw + 1;
+        return .{ .cursor = cursor, .rows = if (insert_eol) @max(text_rows, cursor.row + 1) else text_rows };
+    }
     var it = LineGraphemes{ .pt = &buf.pt, .pos = ls, .end = end };
     while (it.next()) |g| {
-        while (hint_i < hints.len and hints[hint_i].line == line and hints[hint_i].character <= g.start - ls) : (hint_i += 1)
+        while (hint_i < hints.len and hints[hint_i].character <= g.start - ls) : (hint_i += 1)
             addWrappedText(&layout, win, hints[hint_i].label);
         const is_tab = std.mem.eql(u8, g.bytes, "\t");
         const cells: u32 = if (is_tab) 1 else win.gwidth(g.bytes);
@@ -412,14 +389,14 @@ fn lineWrap(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line:
             for (0..tab_width) |_| layout.add(1);
         } else layout.add(cells);
     }
-    while (hint_i < hints.len and hints[hint_i].line == line) : (hint_i += 1) addWrappedText(&layout, win, hints[hint_i].label);
+    while (hint_i < hints.len) : (hint_i += 1) addWrappedText(&layout, win, hints[hint_i].label);
     if (result == null) result = layout.cursor();
     if (foldAt(buf, line)) |f| {
         var mbuf: [24]u8 = undefined;
         addWrappedText(&layout, win, std.fmt.bufPrint(&mbuf, " … {d} lines", .{f.hiddenCount()}) catch "");
     }
     var rows = layout.pos.row + 1;
-    if (self.state.mode == .insert and buf_index == self.current and buf.pt.lineOf(self.curCursor().*) == line and self.curCursor().* == end)
+    if (insert_eol)
         rows = @max(rows, result.?.row + 1);
     return .{ .cursor = result.?, .rows = rows };
 }
@@ -427,17 +404,10 @@ pub fn lineDisplayRows(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: u
     return lineWrap(self, win, buf, buf_index, line, content_width, null).rows;
 }
 
-fn markdownVirtualRows(win: vaxis.Window, layout: ?*const markdown.Layout, line: u32, content_width: u32, before: bool, after: bool) u32 {
+pub fn markdownTopRuleRows(layout: ?*const markdown.Layout, line: u32) u32 {
     const md = layout orelse return 0;
     const info = md.get(line) orelse return 0;
-    var rows: u32 = 0;
-    if (before) {
-        for (info.before) |text| rows += markdown.wrappedRows(win, text, content_width);
-    }
-    if (after) {
-        for (info.after) |text| rows += markdown.wrappedRows(win, text, content_width);
-    }
-    return rows;
+    return @intFromBool(info.top_rule != null);
 }
 
 fn loadMarkdownImage(self: *App, path: []const u8) !vaxis.Image {
@@ -494,73 +464,91 @@ fn hideInactiveMarkdownImages(self: *App) void {
     self.markdown_visible_images.clearRetainingCapacity();
 }
 
-fn markdownImageRows(self: *App, win: vaxis.Window, info: markdown.Line, content_width: u32) u32 {
-    _ = content_width;
-    const image = info.image orelse return 0;
-    const path = image.path orelse return 0;
-    if (!self.vx.caps.kitty_graphics) return 0;
+fn markdownImage(self: *App, info: markdown.Line) ?vaxis.Image {
+    if (!self.vx.caps.kitty_graphics) return null;
+    if (info.diagram) |diagram| return self.mermaid.image(diagram);
+    const image = info.image orelse return null;
+    const path = image.path orelse return null;
     if (self.markdown_images.get(path) == null) {
         // Capability responses and image loads can arrive after the layout
         // was built; load on demand here so the first frame that renders the
         // image can place it, instead of caching a zero-row placeholder.
-        const key = self.alloc.dupe(u8, path) catch return 0;
+        const key = self.alloc.dupe(u8, path) catch return null;
         const loaded = loadMarkdownImage(self, path) catch {
             self.markdown_images.put(key, .failed) catch self.alloc.free(key);
-            return 0;
+            return null;
         };
         self.markdown_images.put(key, .{ .loaded = loaded }) catch {
             self.alloc.free(key);
-            return 0;
+            self.vx.freeImage(self.tty.writer(), loaded.id);
+            return null;
         };
     }
-    const entry = self.markdown_images.get(path) orelse return 0;
-    const loaded = switch (entry) {
+    return switch (self.markdown_images.get(path).?) {
         .loaded => |img| img,
-        .failed => return 0,
+        .failed => null,
     };
-    const size = loaded.cellSize(win) catch return 0;
-    if (size.rows == 0 or size.cols == 0) return 0;
-    return @min(@as(u32, size.rows), 20);
+}
+
+const MarkdownImageFit = struct {
+    rows: u32,
+    options: vaxis.Image.DrawOptions = .{},
+};
+
+fn fitMarkdownImage(img: vaxis.Image, win: vaxis.Window, cols: u32, rows: u32) ?MarkdownImageFit {
+    if (cols == 0 or rows == 0 or win.screen.width_pix == 0 or win.screen.height_pix == 0) return null;
+    const cell_w = std.math.divCeil(u64, win.screen.width_pix, win.screen.width) catch return null;
+    const cell_h = std.math.divCeil(u64, win.screen.height_pix, win.screen.height) catch return null;
+    const max_width = cols * cell_w;
+    const max_height = rows * cell_h;
+    if (img.width <= max_width and img.height <= max_height)
+        return .{ .rows = @intCast(std.math.divCeil(u64, img.height, cell_h) catch return null) };
+    // Give Kitty the limiting axis. The other axis scales proportionally.
+    if (max_width * img.height <= max_height * img.width) {
+        const height = std.math.divCeil(u64, max_width * img.height, @as(u64, img.width) * cell_h) catch return null;
+        return .{ .rows = @intCast(height), .options = .{ .size = .{ .cols = @intCast(cols) } } };
+    }
+    return .{ .rows = rows, .options = .{ .size = .{ .rows = @intCast(rows) } } };
+}
+
+fn markdownImageRows(self: *App, win: vaxis.Window, info: markdown.Line, content_width: u32) u32 {
+    const loaded = markdownImage(self, info) orelse return 0;
+    const fit = fitMarkdownImage(loaded, win, content_width, 20) orelse return 0;
+    return fit.rows;
 }
 
 fn drawMarkdownImage(self: *App, a: std.mem.Allocator, win: vaxis.Window, rect: LeafRect, row: u32, gutter: u32, content_width: u32, info: markdown.Line) !u32 {
-    const rows = markdownImageRows(self, win, info, content_width);
-    if (rows == 0 or row >= rect.row + rect.height) return row;
-    const image_info = info.image.?;
-    const loaded = switch (self.markdown_images.get(image_info.path.?).?) {
-        .loaded => |img| img,
-        .failed => unreachable,
-    };
+    if (row >= rect.row + rect.height or !self.vx.caps.kitty_graphics) return row;
+    if (info.diagram) |diagram| @import("mermaid.zig").State.request(self, diagram);
+    const loaded = markdownImage(self, info) orelse return row;
+    const fit = fitMarkdownImage(loaded, win, content_width, @min(20, rect.row + rect.height - row)) orelse return row;
     const blank = try a.alloc(u8, gutter + content_width);
     @memset(blank, ' ');
     const blank_seg = [_]vaxis.Segment{.{ .text = blank, .style = .{ .bg = .{ .rgb = self.theme.bg } } }};
     var y = row;
-    const last = @min(row + rows, rect.row + rect.height);
+    const last = row + fit.rows;
     while (y < last) : (y += 1) {
         _ = win.print(&blank_seg, .{ .row_offset = @intCast(y), .col_offset = @intCast(rect.col), .wrap = .none });
     }
-    const size = loaded.cellSize(win) catch return last;
     const sub = win.child(.{
         .x_off = @intCast(rect.col + gutter),
         .y_off = @intCast(row),
         .width = @intCast(content_width),
-        .height = @intCast(rows),
+        .height = @intCast(fit.rows),
     });
-    const options: vaxis.Image.DrawOptions = if (size.rows <= rows and size.cols <= content_width)
-        .{ .scale = .contain }
-    else
-        .{ .scale = .fit };
-    loaded.draw(sub, options) catch return last;
+    loaded.draw(sub, fit.options) catch return last;
     if (std.mem.indexOfScalar(u32, self.markdown_visible_images.items, loaded.id) == null) {
         try self.markdown_visible_images.append(self.alloc, loaded.id);
     }
     return last;
 }
 
-fn displayRowsWithMarkdown(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line: u32, content_width: u32, layout: ?*const markdown.Layout) u32 {
-    var rows = self.lineDisplayRows(win, buf, buf_index, line, content_width);
+pub fn displayRowsWithMarkdown(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line: u32, content_width: u32, layout: ?*const markdown.Layout, cursor_line: u32) u32 {
     if (layout) |md| {
         if (md.get(line)) |info| {
+            const virtual_rows = markdownImageRows(self, win, info, content_width) +
+                @intFromBool(info.top_rule != null) + @intFromBool(info.bottom_rule != null);
+            if (info.wrapped_table) |table| return virtual_rows + @as(u32, @intCast(table.rows.len));
             var display_width = info.display_width;
             if (display_width == 0 and info.gaps.len == 1 and
                 info.gaps[0].start == buf.pt.lineStart(line) and
@@ -568,12 +556,14 @@ fn displayRowsWithMarkdown(self: *App, win: vaxis.Window, buf: *Buffer, buf_inde
             {
                 display_width = self.textWidth(win, info.gaps[0].text);
             }
-            if (display_width > 0) rows = @max(1, (display_width + content_width - 1) / content_width);
-            rows += markdownVirtualRows(win, layout, line, content_width, true, true);
-            rows += markdownImageRows(self, win, info, content_width);
+            const rows = if (display_width > 0 and line != cursor_line)
+                @max(1, (display_width + content_width - 1) / content_width)
+            else
+                self.lineDisplayRows(win, buf, buf_index, line, content_width);
+            return rows + virtual_rows;
         }
     }
-    return rows;
+    return self.lineDisplayRows(win, buf, buf_index, line, content_width);
 }
 
 /// On-screen position of byte `pos` (on buffer line `line`) in the FOCUSED
@@ -587,63 +577,136 @@ fn displayRowsWithMarkdown(self: *App, win: vaxis.Window, buf: *Buffer, buf_inde
 pub const ScreenPos = struct { row: u32, col: u32 };
 pub fn focusedScreenPos(self: *App, win: vaxis.Window, rect: LeafRect, line: u32, pos: u32) ScreenPos {
     const buf = self.cur();
-    const cw: u32 = @max(rect.width -| self.gutterWidth(buf.pt.lineCount()), 1);
+    const cw: u32 = @max(rect.width -| self.gutterWidthFor(buf.pt.lineCountUpperBound(), rect.width), 1);
     const md_layout = if (self.state.mode == .normal and !self.mc_active and !self.em_active and self.markdown_frame_buf == self.current)
         self.markdown_frame
     else
         null;
     var row: u32 = 0;
     var l = self.curViewTop().*;
+    const cursor_line = buf.pt.lineOf(self.curCursor().*);
     while (l < line) : (l = foldNextLine(buf, l)) {
-        row += displayRowsWithMarkdown(self, win, buf, self.current, l, cw, md_layout);
+        row += displayRowsWithMarkdown(self, win, buf, self.current, l, cw, md_layout, cursor_line);
     }
-    row += markdownVirtualRows(win, md_layout, line, cw, true, false);
-    const wrapped = lineWrap(self, win, buf, self.current, line, cw, pos);
+    row += markdownTopRuleRows(md_layout, line);
+    const cursor = markdownCursor(md_layout, line, pos) orelse lineWrap(self, win, buf, self.current, line, cw, pos).cursor;
     const skipped = self.windows.items[self.current_win].view_wrap;
     return .{
-        .row = (row + wrapped.cursor.row) -| skipped,
-        .col = @min(wrapped.cursor.col, cw - 1),
+        .row = (row + cursor.row) -| skipped,
+        .col = @min(cursor.col, cw - 1),
     };
 }
 
-fn printMarkdownVirtual(
+fn markdownCursor(layout: ?*const markdown.Layout, line: u32, pos: u32) ?wrap.Pos {
+    const info = (layout orelse return null).get(line) orelse return null;
+    return (info.wrapped_table orelse return null).cursorAt(pos);
+}
+
+fn printMarkdownRule(
     a: std.mem.Allocator,
     win: vaxis.Window,
     rect: LeafRect,
-    start_row: u32,
+    row: u32,
     gutter: u32,
-    content_width: u32,
-    lines: []const []const u8,
+    rule: ?[]const u8,
     style: vaxis.Style,
 ) !u32 {
-    var row = start_row;
+    const text = rule orelse return row;
+    if (row >= rect.row + rect.height) return row;
+    // A table rule is a single structural row. The layout already sizes
+    // its cells; never feed a corner into an ordinary text continuation.
+    const pane_row = win.child(.{
+        .x_off = @intCast(rect.col),
+        .y_off = @intCast(row),
+        .width = @intCast(rect.width),
+        .height = 1,
+    });
     const blank = try a.alloc(u8, gutter);
     @memset(blank, ' ');
-    for (lines) |text| {
-        var offset: usize = 0;
-        while (offset < text.len or (text.len == 0 and offset == 0)) {
-            if (row >= rect.row + rect.height) return row;
-            var take: usize = 0;
-            var used: u32 = 0;
-            var iter = vaxis.unicode.graphemeIterator(text[offset..]);
-            while (iter.next()) |g| {
-                const gw: u32 = win.gwidth(g.bytes(text[offset..]));
-                if (used + gw > content_width and used > 0) break;
-                used += gw;
-                take = g.start + g.len;
+    const segs = [_]vaxis.Segment{
+        .{ .text = blank, .style = style },
+        // The per-buffer layout may be replaced by another split this frame.
+        .{ .text = try a.dupe(u8, text), .style = style },
+    };
+    _ = pane_row.print(&segs, .{ .wrap = .none });
+    return row + 1;
+}
+
+fn drawWrappedTable(
+    self: *App,
+    a: std.mem.Allocator,
+    win: vaxis.Window,
+    rect: LeafRect,
+    gutter: u32,
+    start_row: u32,
+    skip: u32,
+    table: markdown.WrappedTableLine,
+    num_str: []const u8,
+    number_style: vaxis.Style,
+    spans: []const syntax.Span,
+    current_line: bool,
+    search: ?*const @import("../editor/search.zig").Index,
+    cursor: ?u32,
+) !u32 {
+    const chrome_text = try a.dupe(u8, table.chrome);
+    const blank = try a.alloc(u8, gutter);
+    @memset(blank, ' ');
+    const bg: vaxis.Color = .{ .rgb = if (current_line) self.theme.bg_curline else self.theme.bg };
+    const limit = rect.row + rect.height;
+    var row = start_row;
+    for (table.rows[@min(skip, table.rows.len)..], skip..) |parts, ri| {
+        if (row >= limit) break;
+        if (current_line) fillStripRow(win, row, rect.col, rect.width, bg);
+        const number = [_]vaxis.Segment{.{ .text = if (ri == 0) num_str else blank, .style = number_style }};
+        _ = win.print(&number, .{ .row_offset = @intCast(row), .col_offset = @intCast(rect.col), .wrap = .none });
+        const edge = [_]vaxis.Segment{.{ .text = chrome_text, .style = .{ .fg = .{ .rgb = self.theme.fg_dim }, .bg = bg } }};
+        const text_start = rect.col + gutter;
+        _ = win.print(&edge, .{ .row_offset = @intCast(row), .col_offset = @intCast(text_start), .wrap = .none });
+        for (parts.items) |part| {
+            const editing = part.draft_end != null;
+            var col = text_start + part.col;
+            for (part.glyphs) |glyph| {
+                const span = std.sort.upperBound(syntax.Span, spans, glyph.start, struct {
+                    fn order(pos: u32, s: syntax.Span) std.math.Order {
+                        return std.math.order(pos, s.end);
+                    }
+                }.order);
+                var style = if (!editing and span < spans.len and spans[span].start <= glyph.start)
+                    autil.syntaxStyle(spans[span].style, self.theme)
+                else
+                    vaxis.Style{ .fg = .{ .rgb = self.theme.fg } };
+                style.bg = if (editing) .{ .rgb = self.theme.bg_sel } else bg;
+                if (if (editing) null else search) |index| {
+                    const hit_i = index.lowerBound(glyph.end);
+                    if (hit_i > 0) {
+                        const hit = index.starts.items[hit_i - 1];
+                        const end = @as(u64, hit) + index.query.?.len;
+                        if (glyph.start < end) {
+                            const primary = if (cursor) |c| c >= hit and c < end else false;
+                            style.bg = .{ .rgb = theme.searchBg(self.theme, if (primary) .current else .match).? };
+                        }
+                    }
+                }
+                win.writeCell(@intCast(col), @intCast(row), .{
+                    .char = .{ .grapheme = try a.dupe(u8, glyph.text), .width = @intCast(glyph.width) },
+                    .style = style,
+                });
+                col += glyph.width;
             }
-            const gutter_seg = [_]vaxis.Segment{.{ .text = blank, .style = style }};
-            _ = win.print(&gutter_seg, .{ .row_offset = @intCast(row), .col_offset = @intCast(rect.col), .wrap = .none });
-            if (take > 0) {
-                const seg = [_]vaxis.Segment{.{ .text = text[offset .. offset + take], .style = style }};
-                _ = win.print(&seg, .{ .row_offset = @intCast(row), .col_offset = @intCast(rect.col + gutter), .wrap = .none });
-            }
-            offset += take;
-            row += 1;
-            if (text.len == 0) break;
         }
+        row += 1;
     }
     return row;
+}
+
+fn drawEditorLineSign(win: vaxis.Window, col: u32, row: u32, glyph: []const u8, fg: ?vaxis.Style, base: vaxis.Style) void {
+    if (glyph.len == 1) return;
+    var style = base;
+    if (fg) |f| style.fg = f.fg;
+    win.writeCell(@intCast(col), @intCast(row), .{
+        .char = .{ .grapheme = glyph, .width = 1 },
+        .style = style,
+    });
 }
 
 /// Render one split window's lines into `rect` (content-area coordinates).
@@ -659,7 +722,7 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
     // cursor sat there) — clamp before any line math, which asserts on
     // out-of-range positions (lineOf / lineStart).
     if (w.cursor > buf.pt.len()) w.cursor = buf.pt.len();
-    if (w.view_top > buf.pt.lineCount() -| 1) w.view_top = buf.pt.lineCount() -| 1;
+    w.view_top = buf.pt.clampLine(w.view_top);
 
     // Fold backstop: the cursor must never sit on a hidden line. Every
     // fold-aware motion snaps already; this catches the paths that don't
@@ -667,22 +730,41 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
     w.cursor = foldSnapPos(buf, w.cursor);
 
     const cursor_line = buf.pt.lineOf(w.cursor);
-    const line_count = buf.pt.lineCount();
+    // Folded ranges can skip arbitrary distances. In an unfolded pane only
+    // the viewport and its next line need to be addressable.
+    const line_count = buf.pt.knownLineCount() orelse if (buf.folds.items.len != 0)
+        buf.pt.lineCount()
+    else
+        buf.pt.clampLine(@max(w.view_top, cursor_line) +| rect.height +| 1) + 1;
     // relative-number gutter: computed once per frame per window
-    const gutter = self.gutterWidth(line_count);
-    const gutter_digits = gutter - 1;
+    const gutter_layout = gutter_model.forPane(buf.pt.lineCountUpperBound(), rect.width);
+    const gutter = gutter_layout.width;
+    const gutter_digits = gutter_layout.number_columns;
     // text columns per screen row: soft wrap splits a line every
     // content_width cells (long lines wrap instead of clipping)
     const content_width: u32 = @max(rect.width -| gutter, 1);
-    if (rect.height == 0) return;
-    const conceal_mode = self.state.mode == .normal and !self.mc_active and !self.em_active;
-    const initial_rows = @min(rect.height, line_count -| w.view_top);
-    _ = try self.visibleSpansFor(buf, a, w.view_top, initial_rows);
-    const initial_decors = try self.visibleDecorsFor(buf, a, w.view_top, initial_rows);
-    const md_layout = try self.visibleMarkdownFor(buf, win, initial_decors, w.view_top, initial_rows, content_width);
-    if (is_focused) {
+    if (rect.height == 0 or rect.width == 0) return;
+    const draft = if (is_focused and self.cell_edit != null) self.cell_edit.?.preview() else null;
+    const conceal_mode = draft != null or (self.state.mode == .normal and !self.mc_active and !self.em_active);
+    const viewport_anchor = if (cursor_line < w.view_top or cursor_line >= w.view_top +| rect.height)
+        cursor_line
+    else
+        w.view_top;
+    const layout_top = viewport_anchor -| rect.height;
+    const layout_rows = @min(rect.height * 3, line_count -| layout_top);
+    const lang = syntax.languageFor(autil.filetypeOf(buf.path));
+    const md_layout = if (conceal_mode and std.mem.eql(u8, lang orelse "", "markdown")) blk: {
+        if (buf.hl == null or buf.syntax_revision != buf.history.revision)
+            _ = try self.visibleSpansFor(buf, a, layout_top, layout_rows);
+        const initial_decors = try self.visibleDecorsFor(buf, a, layout_top, layout_rows);
+        if (draft != null and buf.hl != null)
+            break :blk try @import("highlight.zig").markdownForRange(buf, a, win, initial_decors, layout_top, layout_rows, content_width, draft);
+        break :blk try self.visibleMarkdownFor(buf, win, initial_decors, layout_top, layout_rows, content_width);
+    } else null;
+    if (is_focused and draft == null) {
         self.markdown_frame = md_layout;
         self.markdown_frame_buf = w.buf;
+        self.markdown_frame_rev = buf.history.revision;
     }
     try prepareMarkdownImages(self, md_layout);
     const active_md = if (conceal_mode) md_layout else null;
@@ -699,37 +781,30 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
     }
     // the cursor's cell column decides which wrap chunk of its line it
     // sits on — that chunk must be visible, not just the line's first row
-    const cursor_layout = lineWrap(self, win, buf, w.buf, cursor_line, content_width, w.cursor);
-    const cur_line_rows = displayRowsWithMarkdown(self, win, buf, w.buf, cursor_line, content_width, active_md);
-    const cursor_before_rows = markdownVirtualRows(win, active_md, cursor_line, content_width, true, false);
-    const cursor_wrap_row: u32 = cursor_before_rows + cursor_layout.cursor.row;
-    // Rows between view_top and the cursor's row (view_top row counts as
-    // row 0). Single forward pass with a ring of per-line row counts: as
-    // the walk advances, view_top follows so the window never spans more
-    // than rect.height rows — the pass ends with view_top at the highest
-    // line for which the cursor's row is still visible.
-    var rows_to_cursor: u32 = 0;
-    {
-        const ring = try a.alloc(u32, rect.height);
-        var head: u32 = 0; // ring slot of view_top's row count
-        var cnt: u32 = 0; // lines in the ring
-        var sum: u32 = 0; // their rows
-        var l = w.view_top;
-        while (l < cursor_line) {
-            const r = displayRowsWithMarkdown(self, win, buf, w.buf, l, content_width, active_md);
-            ring[(head + cnt) % rect.height] = r;
-            cnt += 1;
-            sum += r;
-            while (sum + cursor_wrap_row >= rect.height and cnt > 0) {
-                sum -= ring[head];
-                head = (head + 1) % rect.height;
-                cnt -= 1;
-                w.view_top = foldNextLine(buf, w.view_top);
-            }
-            l = foldNextLine(buf, l);
-        }
-        rows_to_cursor = sum + cursor_wrap_row;
+    const draft_cursor = blk: {
+        if (draft == null) break :blk null;
+        const info = (active_md orelse break :blk null).get(cursor_line) orelse break :blk null;
+        const table = info.wrapped_table orelse break :blk null;
+        break :blk table.draftCursorAt(self.cell_edit.?.cursor);
+    };
+    const cursor_pos = draft_cursor orelse markdownCursor(active_md, cursor_line, w.cursor) orelse
+        lineWrap(self, win, buf, w.buf, cursor_line, content_width, w.cursor).cursor;
+    const cur_line_rows = displayRowsWithMarkdown(self, win, buf, w.buf, cursor_line, content_width, active_md, cursor_line);
+    const cursor_before_rows = markdownTopRuleRows(active_md, cursor_line);
+    const cursor_wrap_row: u32 = cursor_before_rows + cursor_pos.row;
+    // Walk back from the destination. Once the screen is full, no earlier
+    // line can be visible. A jump to EOF costs at most one viewport of
+    // measurements even when the old viewport was millions of lines away.
+    var rows_to_cursor = cursor_wrap_row;
+    var top = cursor_line;
+    while (top > w.view_top and rows_to_cursor < rect.height) {
+        const prev = foldPrevLine(buf, top);
+        const rows = displayRowsWithMarkdown(self, win, buf, w.buf, prev, content_width, active_md, cursor_line);
+        if (rows >= rect.height - rows_to_cursor) break;
+        rows_to_cursor += rows;
+        top = prev;
     }
+    w.view_top = top;
     w.view_wrap = if (w.view_top == cursor_line and cursor_wrap_row >= rect.height)
         cursor_wrap_row - rect.height + 1
     else
@@ -747,7 +822,7 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
     // EOF, showing "~" filler rows below the last line (vim behavior).
     if (!w.view_pinned) {
         // rows from view_top through the END of the cursor line
-        var below: u32 = rows_to_cursor + (cur_line_rows - cursor_wrap_row);
+        var below: u32 = rows_to_cursor + (cur_line_rows -| cursor_wrap_row);
         // Count the visible rows below the cursor, but only up to the
         // viewport height: the pull-up below only cares whether fewer
         // than `height` rows remain, and the walk to EOF is O(lines)
@@ -756,11 +831,11 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
         var l = cursor_line;
         while (l + 1 < line_count and below < rect.height) {
             l = foldNextLine(buf, l);
-            below += displayRowsWithMarkdown(self, win, buf, w.buf, l, content_width, active_md);
+            below += displayRowsWithMarkdown(self, win, buf, w.buf, l, content_width, active_md, cursor_line);
         }
         while (below < rect.height and w.view_top > 0) {
             const prev = foldPrevLine(buf, w.view_top);
-            const r = displayRowsWithMarkdown(self, win, buf, w.buf, prev, content_width, active_md);
+            const r = displayRowsWithMarkdown(self, win, buf, w.buf, prev, content_width, active_md, cursor_line);
             // pulling `prev` in adds r rows above the cursor — stop before
             // its row would scroll off the bottom
             if (rows_to_cursor + r >= rect.height) break;
@@ -930,6 +1005,15 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
             }
         }
     }
+    // ---- scope range emphasis (issue #14) ----
+    // The horizontal rule marks the ACTIVE scope's header line: its source
+    // cells from the structural indent to the end of the line's text. It is
+    // deliberately not the removed full-row SGR underline — gutter/indent
+    // guides, inlay hints, diagnostic virtual text and EOL padding never
+    // carry it, and it is clipped to this window. Only the keyboard-active
+    // window shows it (focus loss drops it next frame); diagnostics are
+    // merged AFTER this style, so their curly/dotted underline wins.
+    const scope_rule_on = self.scope_underline and is_focused and self.editorOwnsKeys() and has_scope;
 
     var span_i: usize = 0;
     var decor_i: usize = 0; // moving pointer into `decors` (rows ascend)
@@ -973,12 +1057,15 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
     }) {
         const md_info = if (active_md) |md| md.get(line) else null;
         const md_source = if (line != cursor_line) md_info else null;
+        const table = if (md_info) |info| info.wrapped_table else null;
+        const skip_rows = if (line == w.view_top) w.view_wrap else 0;
+        const skip_before = table != null and skip_rows > 0 and md_info.?.top_rule != null;
         if (md_info) |info| {
             const virtual_style: vaxis.Style = .{
                 .fg = .{ .rgb = self.theme.fg_dim },
                 .bg = .{ .rgb = if (info.fence) self.theme.bg_alt else self.theme.bg },
             };
-            row = try printMarkdownVirtual(a, win, rect, row, gutter, content_width, info.before, virtual_style);
+            if (!skip_before) row = try printMarkdownRule(a, win, rect, row, gutter, info.top_rule, virtual_style);
             if (row >= rect.row + rect.height) break;
         }
         const rel: u32 = if (line == cursor_line)
@@ -996,10 +1083,13 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
         const row_i: usize = (row - rect.row);
         const num_str = num_buf[row_i * gutter ..][0..gutter];
         @memset(num_str[0..gutter], ' ');
-        @memcpy(num_str[gutter_digits - num_raw.len .. gutter_digits], num_raw);
-        num_str[gutter - 1] = ' ';
+        if (gutter_digits > 0) {
+            // forPane either reserves every digit or hides the field.
+            std.debug.assert(num_raw.len <= gutter_digits);
+            @memcpy(num_str[gutter_digits - num_raw.len .. gutter_digits], num_raw);
+        }
 
-        // LSP diagnostic mark in the gutter's last column (this window
+        // LSP diagnostic mark in the gutter's dedicated sign column (this window
         // shows the current buffer → marks the current file's
         // diagnostics). Nerd Font icons (spec: 图标体系 = Nerd Font),
         // like nvim's diagnostic gutter: ✖ for errors, ⚠ warnings, ℹ
@@ -1067,6 +1157,34 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
                     }
                 }
             }
+        }
+
+        // Source and rendered tables share the same number and sign gutter.
+        const is_cur_line = line == cursor_line;
+        const cursorline_style: vaxis.Style = if (is_cur_line)
+            .{ .bg = .{ .rgb = self.theme.bg_curline }, .fg = .{ .rgb = self.theme.fg } }
+        else
+            .{ .bg = .{ .rgb = self.theme.bg_alt }, .fg = .{ .rgb = self.theme.fg_faint } };
+        const sign = if (diag_mark.len > 1) diag_mark else if (git_mark) |kind| switch (kind) {
+            .added, .modified => "\u{258e}",
+            .removed_above => "\u{2581}",
+            .removed_below => "\u{2594}",
+        } else " ";
+        const sign_fg = if (diag_mark.len > 1) diag_mark_fg else git_mark_fg;
+        const line_row = row;
+        if (table) |wrapped_table| {
+            const skip = skip_rows - @intFromBool(skip_before);
+            if (is_focused and is_cur_line) self.rendered_cursor_row = row + (cursor_pos.row -| skip);
+            const query = self.activeSearchQuery();
+            if (query) |q| try buf.search_index.ensure(self.alloc, &buf.pt, buf.history.revision, q);
+            row = try drawWrappedTable(self, a, win, rect, gutter, row, skip, wrapped_table, num_str, cursorline_style, merged, is_cur_line, if (query != null) &buf.search_index else null, if (is_focused) w.cursor else null);
+            if (skip == 0 and gutter_layout.show_sign)
+                drawEditorLineSign(win, rect.col + gutter_layout.sign_column, line_row, sign, sign_fg, cursorline_style);
+            const info = md_info.?;
+            const virtual_style: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_dim }, .bg = .{ .rgb = self.theme.bg } };
+            row = try printMarkdownRule(a, win, rect, row, gutter, info.bottom_rule, virtual_style);
+            row = try drawMarkdownImage(self, a, win, rect, row, gutter, content_width, info);
+            continue;
         }
 
         const line_len = buf.pt.lineTextLen(line);
@@ -1148,15 +1266,12 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
 
         // split the line into styled runs: syntax fg from the merged
         // spans, cursorline bg on the cursor's row, selection bg wins
-        const is_cur_line = line == cursor_line;
         segs.clearRetainingCapacity();
-        // gutter: always painted (bg_alt), cursor line slightly brighter
-        const cursorline_style: vaxis.Style = if (is_cur_line)
-            .{ .bg = .{ .rgb = self.theme.bg_curline }, .fg = .{ .rgb = self.theme.fg } }
-        else
-            .{ .bg = .{ .rgb = self.theme.bg_alt }, .fg = .{ .rgb = self.theme.fg_faint } };
-        try segs.append(a, .{ .text = num_str[0 .. gutter - 1], .style = cursorline_style });
-        try segs.append(a, .{ .text = num_str[gutter - 1 .. gutter], .style = cursorline_style });
+        const gutter_split = gutter -| 1;
+        // Always keep two segments: the wrap loop skips them, including
+        // when a one-cell pane has no number/sign gutter at all.
+        try segs.append(a, .{ .text = num_str[0..gutter_split], .style = cursorline_style });
+        try segs.append(a, .{ .text = num_str[gutter_split..gutter], .style = cursorline_style });
         if (md_source) |info| {
             if (info.prefix.len > 0) try segs.append(a, .{ .text = info.prefix, .style = .{
                 .fg = .{ .rgb = self.theme.fg_dim },
@@ -1187,7 +1302,7 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
         const line_hints = if (self.inlay_stale or self.inlay_buf != w.buf)
             &.{}
         else
-            try self.lineHints(a, line);
+            self.lineHints(line);
         var hint_i: usize = 0;
         // scope membership for this line: focused windows use the
         // animation spread range, others the full scope
@@ -1221,28 +1336,42 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
         var indent_cols: u32 = 0;
         var ib: u32 = 0;
         while (ib < indent_end) : (ib += 1) indent_cols += if (text[ib] == '\t') tab_width else 1;
-        if (indent_end > 0) {
+        // Source byte range of the scope-header rule. Starting at the end of
+        // the structural indent skips the guide cells; trailing whitespace is
+        // not source emphasis, so it is trimmed off the end (never below the
+        // first source byte).
+        var scope_from: u32 = 0;
+        var scope_to: u32 = 0;
+        if (scope_rule_on and line == scope_start_line and indent_end < n) {
+            scope_from = indent_end;
+            var scope_end = n;
+            while (scope_end > scope_from and (text[scope_end - 1] == ' ' or text[scope_end - 1] == '\t')) scope_end -= 1;
+            scope_to = scope_end;
+        }
+        {
             const indent_levels: u32 = indent_cols / tab_width;
-            // hints anchored at/inside the indent region render before it
-            // (normally none: hints annotate tokens, which start past the
-            // indent) — keeps the hint-before-text ordering of the main loop
-            while (hint_i < line_hints.len and line_hints[hint_i].character <= indent_end) {
-                const hint = line_hints[hint_i];
-                if (hint.label.len > 0) {
-                    const hint_sel = ib >= sel_s and ib < sel_e;
-                    try segs.append(a, .{
-                        .text = hint.label,
-                        .style = .{
-                            .fg = .{ .rgb = theme.hintFg(self.theme) },
-                            .bg = .{ .rgb = if (hint_sel) self.theme.bg_sel else if (is_cur_line) self.theme.bg_curline else self.theme.bg },
-                        },
-                    });
-                }
-                hint_i += 1;
-            }
-            var gcol: u32 = 0; // expanded column of the current indent cell
+            var gcol: u32 = 0; // source indentation cells, excluding hints
             ib = 0;
-            while (ib < indent_end) : (ib += 1) {
+            while (ib <= indent_end) : (ib += 1) {
+                // Interleave virtual text with the whitespace at its real
+                // byte anchor. A parameter hint at indent_end belongs AFTER
+                // the indent, while an anchor inside it splits the guides.
+                // The final iteration also handles BOL/empty-line anchors.
+                while (hint_i < line_hints.len and line_hints[hint_i].character <= ib) {
+                    const hint = line_hints[hint_i];
+                    if (hint.label.len > 0) {
+                        const hint_sel = ib >= sel_s and ib < sel_e;
+                        try segs.append(a, .{
+                            .text = hint.label,
+                            .style = .{
+                                .fg = .{ .rgb = theme.hintFg(self.theme) },
+                                .bg = .{ .rgb = if (hint_sel) self.theme.bg_sel else if (is_cur_line) self.theme.bg_curline else self.theme.bg },
+                            },
+                        });
+                    }
+                    hint_i += 1;
+                }
+                if (ib == indent_end) break;
                 const cell_w: u32 = if (text[ib] == '\t') tab_width else 1;
                 var j: u32 = 0;
                 while (j < cell_w) : (j += 1) {
@@ -1290,7 +1419,8 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
             if (prev_blank != null and line == prev_blank.? + 1) {
                 ctx_levels = blank_run_ctx;
             } else {
-                ctx_levels = self.blankContextLevels(buf, line, line_count);
+                const context_count = buf.pt.knownLineCount() orelse (buf.pt.clampLine(line +| 500) + 1);
+                ctx_levels = self.blankContextLevels(buf, line, context_count);
                 blank_run_ctx = ctx_levels;
             }
             prev_blank = line;
@@ -1462,11 +1592,17 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
                 style.ul = f.ul;
                 style.ul_style = f.ul_style;
             }
-            // Scope emphasis stays in the guide column (highlighted below)
-            // and the cursor line surface. The old full-width SGR underline
-            // on the scope's first line read as a stray rule across the
-            // reading surface and leaked into later virtual text on terminals
-            // that only repaint changed cells; it is deliberately gone.
+            // Scope-header range emphasis (issue #14): underline only, so
+            // the syntax fg and the selection/cursorline bg survive. The
+            // segment is clipped exactly at the source end (no EOL padding),
+            // and diagnostics below overwrite this underline when they
+            // overlap — they always keep priority.
+            if (scope_to > scope_from and col < scope_to) {
+                const scope_style = chrome.scopeRangeStyle(self.theme);
+                style.ul = scope_style.ul;
+                style.ul_style = scope_style.ul_style;
+                if (next > scope_to) next = scope_to;
+            }
             const diagnostic_run = lsp_diag.rangeRun(diagnostic_ranges, col, n);
             next = @min(next, diagnostic_run.end);
             if (diagnostic_run.severity) |severity| diagnostic_ui.underline(self, &style, severity);
@@ -1476,16 +1612,16 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
                 // skips 0-width chars) and their drawn width matches
                 // lineCellCol/textWidth — otherwise the cursor column and
                 // the visible line disagree on tab-containing files.
-                var expanded = std.ArrayList(u8).empty;
-                for (seg_text) |b| {
-                    if (b == '\t') {
-                        var k: u32 = 0;
-                        while (k < tab_width) : (k += 1) try expanded.append(a, ' ');
-                    } else {
-                        try expanded.append(a, b);
-                    }
+                var from: usize = 0;
+                for (seg_text, 0..) |b, i| {
+                    if (b != '\t') continue;
+                    if (i > from) try segs.append(a, .{ .text = seg_text[from..i], .style = style });
+                    const spaces = try a.alloc(u8, tab_width);
+                    @memset(spaces, ' ');
+                    try segs.append(a, .{ .text = spaces, .style = style });
+                    from = i + 1;
                 }
-                try segs.append(a, .{ .text = expanded.items, .style = style });
+                if (from < seg_text.len) try segs.append(a, .{ .text = seg_text[from..], .style = style });
             } else {
                 try segs.append(a, .{ .text = seg_text, .style = style });
             }
@@ -1548,26 +1684,21 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
             }
         }
 
-        if (self.search_hl_active and self.last_search != null) {
-            const cursor_off: u32 = if (line == cursor_line and self.curCursor().* >= line_start)
-                self.curCursor().* - line_start
-            else
-                0;
-            try applySearchHighlight(self, a, &segs, text[0..n], cursor_off, line == cursor_line);
+        if (self.activeSearchQuery()) |query| {
+            try buf.search_index.ensure(self.alloc, &buf.pt, buf.history.revision, query);
+            try applySearchHighlight(self, a, &segs, text[0..n], &buf.search_index, line_start, if (is_focused) w.cursor else null);
         }
 
         // Soft wrap: split the content segments (everything past the two
         // gutter segments) into content_width-cell chunks, one screen row
         // each. The gutter shows the line number on the first chunk row
         // and blanks on continuation rows (vim 'wrap' + 'number').
-        const line_row = row; // first chunk row: number + diag/git marks
         if (is_focused and line == cursor_line) {
             self.rendered_cursor_row = line_row + (cursor_wrap_row - cursor_before_rows) -| (if (line == w.view_top) w.view_wrap else 0);
         }
         var seg_i: usize = 2; // skip the two gutter segments
         var seg_off: usize = 0; // grapheme-aligned byte offset into seg.text
         var wrap_row: u32 = 0;
-        const skip_rows = if (line == w.view_top) w.view_wrap else 0;
         while (row < rect.row + rect.height) {
             const visible = wrap_row >= skip_rows;
             // Cursor line is a full-width surface: paint the whole content
@@ -1624,41 +1755,18 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
             if (consumed) {
                 // The insertion point after an exactly full line owns an
                 // empty continuation row; don't paint the next line there.
-                if (line == cursor_line and cursor_layout.cursor.row == wrap_row and self.state.mode == .insert and row < rect.row + rect.height) row += 1;
+                if (line == cursor_line and cursor_pos.row == wrap_row and self.state.mode == .insert and row < rect.row + rect.height) row += 1;
                 break;
             }
         }
-        // diagnostic mark: writeCell AFTER the line print so the glyph is
-        // not overwritten by the gutter segment (on the line's FIRST row)
-        if (diag_mark.len > 1) { // Nerd Font icon (multi-byte); " " = none
-            var mark_style = cursorline_style;
-            if (diag_mark_fg) |f| mark_style.fg = f.fg;
-            win.writeCell(@intCast(rect.col + gutter - 1), @intCast(line_row), .{
-                .char = .{ .grapheme = diag_mark, .width = 1 },
-                .style = mark_style,
-            });
-        } else if (git_mark) |k| {
-            // git sign in the same cell (diagnostics win the priority).
-            // Glyphs: ▎ for added/modified, ▁/▔ half-blocks for deleted
-            // (signify-style markers on the neighbor lines).
-            var mark_style = cursorline_style;
-            if (git_mark_fg) |f| mark_style.fg = f.fg;
-            const glyph: []const u8 = switch (k) {
-                .added, .modified => "\u{258e}", // ▎ left half block
-                .removed_above => "\u{2581}", // ▁ lower eighth block
-                .removed_below => "\u{2594}", // ▔ upper eighth block
-            };
-            win.writeCell(@intCast(rect.col + gutter - 1), @intCast(line_row), .{
-                .char = .{ .grapheme = glyph, .width = 1 },
-                .style = mark_style,
-            });
-        }
+        if (gutter_layout.show_sign)
+            drawEditorLineSign(win, rect.col + gutter_layout.sign_column, line_row, sign, sign_fg, cursorline_style);
         if (md_info) |info| {
             const virtual_style: vaxis.Style = .{
                 .fg = .{ .rgb = self.theme.fg_dim },
                 .bg = .{ .rgb = if (info.fence) self.theme.bg_alt else self.theme.bg },
             };
-            row = try printMarkdownVirtual(a, win, rect, row, gutter, content_width, info.after, virtual_style);
+            row = try printMarkdownRule(a, win, rect, row, gutter, info.bottom_rule, virtual_style);
             row = try drawMarkdownImage(self, a, win, rect, row, gutter, content_width, info);
         }
     }
@@ -1689,18 +1797,6 @@ pub fn hoverFenceSegs(self: *App, a: std.mem.Allocator, line: []const u8, cols: 
         @memset(pad, ' ');
         try segs.append(a, .{ .text = pad, .style = style });
     }
-    return segs.items;
-}
-
-/// A blank markdown fence row: the ``` markers are concealed (not dimmed),
-/// so a hover renders like markdown instead of like source text. The row is
-/// still painted with bg_float to keep the floating panel solid.
-pub fn hoverBlankSegs(self: *App, a: std.mem.Allocator, cols: u32) ![]vaxis.Segment {
-    var segs = std.ArrayList(vaxis.Segment).empty;
-    const style: vaxis.Style = .{ .bg = .{ .rgb = self.theme.bg_float } };
-    const pad = try a.alloc(u8, @intCast(cols));
-    @memset(pad, ' ');
-    try segs.append(a, .{ .text = pad, .style = style });
     return segs.items;
 }
 
@@ -1756,18 +1852,6 @@ pub fn hoverCodeLineSegs(self: *App, a: std.mem.Allocator, block: []const u8, li
 /// rowAllBg on hover rows). The text slices reference the caller's owned
 /// hover buffer, and the padding is allocator-owned — both outlive the
 /// render call.
-/// Literal one-segment renderer for plaintext hover content. Unlike
-/// hoverLineSegs it never hides Markdown markers or starts fences: a server
-/// that negotiated plaintext (or an unknown contentFormat) must be shown
-/// exactly as sent.
-pub fn hoverPlainLineSegs(self: *App, a: std.mem.Allocator, line: []const u8, cols: u32) ![]vaxis.Segment {
-    const base: vaxis.Style = .{ .bg = .{ .rgb = self.theme.bg_float }, .fg = .{ .rgb = self.theme.fg } };
-    const shown = buffer.utf8.truncateWidth(line, cols);
-    const segs = try a.alloc(vaxis.Segment, 1);
-    segs[0] = .{ .text = shown, .style = base };
-    return segs;
-}
-
 pub fn hoverLineSegs(self: *App, a: std.mem.Allocator, line: []const u8, cols: u32) ![]vaxis.Segment {
     var segs = std.ArrayList(vaxis.Segment).empty;
     const base: vaxis.Style = .{ .bg = .{ .rgb = self.theme.bg_float }, .fg = .{ .rgb = self.theme.fg } };
@@ -1886,9 +1970,8 @@ pub fn hoverLineSegs(self: *App, a: std.mem.Allocator, line: []const u8, cols: u
     return segs.items;
 }
 /// Render the left navigator. Two layouts:
-///   * >= 90 cols — the closed 30-cell panel: branded top border (`OZ`),
-///     workspace/branch line, icon+label+count tab strip, then the active
-///     tab's real content.
+///   * >= 90 cols — a 30-cell auxiliary column with a single mode strip
+///     and shared right divider, followed by the active tab's real content.
 ///   * < 90 cols  — a 7-cell icon rail (`OZ`, folder/notes/agents). Selecting
 ///     an icon opens the same 30-cell panel as a peek overlay over the
 ///     editor; Esc/outside-click closes it. The editor keeps its full width
@@ -1914,141 +1997,33 @@ pub fn renderNavigator(self: *App, a: std.mem.Allocator, win: vaxis.Window, heig
     }
 }
 
-/// The 30-cell navigator box. `peek` adds the close affordance and is only
-/// used in compact mode; full mode draws the same box in place.
+/// One compact mode strip and a shared right divider. The navigator owns
+/// its body but has no nested frame, brand row or repeated workspace row.
 fn renderNavigatorPanel(self: *App, a: std.mem.Allocator, win: vaxis.Window, height: u32, peek: bool) !void {
-    const ft_col: u32 = 0;
-    const ft_width: u32 = nav_tabs.panel_width;
-    const ft_top = self.contentTop(a);
-    const ft_bottom = height - status_row_count; // above the status bar
-    if (ft_bottom < ft_top + nav_tabs.full_header_rows + 1) return;
-    const usable = ft_width - 2; // cells between the two borders
-    const panel_bg: vaxis.Color = .{ .rgb = self.theme.bg };
-    const nav_focused = self.focus == .navigator and self.ai.focus == .editor;
-    const border_style = chrome.panelBorderStyle(self.theme, nav_focused, panel_bg);
-    const brand_style: vaxis.Style = .{ .fg = .{ .rgb = self.theme.accent }, .bg = panel_bg, .bold = true };
-
-    // Paint the whole panel before anything else: every interior cell then
-    // has the editor background, not a terminal-default hole.
-    const panel = win.child(.{
-        .x_off = @intCast(ft_col),
-        .y_off = @intCast(ft_top),
-        .width = @intCast(ft_width),
-        .height = @intCast(ft_bottom - ft_top),
-    });
-    panel.fill(.{ .style = .{ .bg = panel_bg } });
-
-    // Body geometry: header rows (border/workspace/tabs/rule) + content +
-    // the bottom border.
-    const body_top = ft_top + nav_tabs.full_header_rows;
-    const body_bottom = ft_bottom - 1; // bottom border row
-    const content_bottom = @max(body_top, body_bottom);
-
-    // Vertical borders first; header rows overwrite only the interior.
-    {
-        var r: u32 = ft_top + 1;
-        while (r < body_bottom) : (r += 1) {
-            const left = [_]vaxis.Segment{.{ .text = "│", .style = border_style }};
-            _ = win.print(&left, .{ .row_offset = @intCast(r), .col_offset = @intCast(ft_col), .wrap = .none });
-            const right = [_]vaxis.Segment{.{ .text = "│", .style = border_style }};
-            _ = win.print(&right, .{ .row_offset = @intCast(r), .col_offset = @intCast(ft_col + ft_width - 1), .wrap = .none });
-        }
+    const width = @min(nav_tabs.panel_width, win.width);
+    const bottom = height -| status_row_count;
+    const top = self.contentTop(a);
+    const body_top = top + nav_tabs.full_header_rows;
+    if (width < nav_tabs.panel_width or bottom <= body_top) return;
+    const bg: vaxis.Color = .{ .rgb = self.theme.bg };
+    const panel = win.child(.{ .x_off = 0, .y_off = @intCast(top), .width = @intCast(width), .height = @intCast(bottom - top) });
+    panel.fill(.{ .style = .{ .bg = bg } });
+    const rule = chrome.separatorStyle(self.theme, .minor, bg);
+    for (top..bottom) |r| win.writeCell(@intCast(width - 1), @intCast(r), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = rule });
+    try renderNavigatorTabs(self, a, win, top);
+    if (peek) {
+        win.writeCell(@intCast(width - 1), @intCast(top), .{ .char = .{ .grapheme = "×", .width = 1 }, .style = .{ .fg = .{ .rgb = self.theme.fg_dim }, .bg = bg } });
+        if (self.mouseTargetsCollecting()) self.addHintTarget(.{ .row = top, .col = width - 1, .width = 1, .height = 1 }, .navigator_peek_close);
     }
-
-    // Branded top border: ╭─ OZ ─────────────────────╮
-    {
-        var segs = std.ArrayList(vaxis.Segment).empty;
-        try segs.append(a, .{ .text = "╭─ ", .style = border_style });
-        try segs.append(a, .{ .text = "OZ", .style = brand_style });
-        try segs.append(a, .{ .text = " ", .style = border_style });
-        var used: u32 = 6; // "╭─ " + "OZ" + " "
-        while (used + 1 < ft_width) : (used += 1) {
-            try segs.append(a, .{ .text = "─", .style = border_style });
-        }
-        try segs.append(a, .{ .text = "╮", .style = border_style });
-        _ = win.print(segs.items, .{ .row_offset = @intCast(ft_top), .col_offset = @intCast(ft_col), .wrap = .none });
-    }
-
-    // Workspace / branch line. The compact peek adds a close `×` at the
-    // inner right edge (the demo's nav-head close affordance).
-    {
-        var ws_buf: [512]u8 = undefined;
-        const line = nav_tabs.workspaceLine(self.curWsName(), self.git_branch, &ws_buf);
-        const text_budget: u32 = usable -| 1 -| (if (peek) @as(u32, 1) else 0);
-        var shown = buffer.utf8.truncateWidth(line, text_budget);
-        const ellipsized = shown.len < line.len and text_budget > 0;
-        if (ellipsized) shown = buffer.utf8.truncateWidth(line, text_budget - 1);
-        // vaxis stores grapheme slices until vx.render(); the workspace-line
-        // scratch buffer is stack-local, so keep the printed slice alive in
-        // the frame arena (the same reason other labels dupe).
-        shown = try a.dupe(u8, shown);
-        const dim: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_dim }, .bg = panel_bg };
-
-        var segs = std.ArrayList(vaxis.Segment).empty;
-        try segs.append(a, .{ .text = "│", .style = border_style });
-        try segs.append(a, .{ .text = " ", .style = dim });
-        try segs.append(a, .{ .text = shown, .style = dim });
-        var used: u32 = 2 + @as(u32, @intCast(buffer.utf8.displayWidth(shown)));
-        if (ellipsized) {
-            try segs.append(a, .{ .text = "…", .style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = panel_bg } });
-            used += 1;
-        }
-        // Close button column (peek) or trailing padding (full).
-        while (used < usable) : (used += 1) {
-            try segs.append(a, .{ .text = " ", .style = dim });
-        }
-        if (peek) {
-            try segs.append(a, .{ .text = "×", .style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = panel_bg, .bold = true } });
-            if (self.mouseTargetsCollecting()) {
-                self.addHintTarget(.{
-                    .row = ft_top + 1,
-                    .col = ft_col + ft_width - 2,
-                    .width = 1,
-                    .height = 1,
-                }, .navigator_peek_close);
-            }
-        }
-        try segs.append(a, .{ .text = "│", .style = border_style });
-        _ = win.print(segs.items, .{ .row_offset = @intCast(ft_top + 1), .col_offset = @intCast(ft_col), .wrap = .none });
-    }
-
-    try renderNavigatorTabs(self, a, win, ft_top + 2);
-
-    // Closing rule under the tab strip: ├────────────────────────────┤
-    {
-        var segs = std.ArrayList(vaxis.Segment).empty;
-        try segs.append(a, .{ .text = "├", .style = border_style });
-        var cx: u32 = 0;
-        while (cx < usable) : (cx += 1) {
-            try segs.append(a, .{ .text = "─", .style = border_style });
-        }
-        try segs.append(a, .{ .text = "┤", .style = border_style });
-        _ = win.print(segs.items, .{ .row_offset = @intCast(ft_top + 3), .col_offset = @intCast(ft_col), .wrap = .none });
-    }
-
-    // Mouse-only wheel region: the content body (never the header rows).
-    self.addMouseScrollTarget(body_top, ft_col, ft_width, body_bottom -| body_top, switch (self.navigator_tab) {
+    self.addMouseScrollTarget(body_top, 0, width, bottom - body_top, switch (self.navigator_tab) {
         .files => .navigator_files,
         .notes => .navigator_notes,
         .agents => .navigator_agents,
     });
-
     switch (self.navigator_tab) {
-        .files => try renderFiletreeRows(self, a, win, body_top, content_bottom, usable),
-        .notes => try renderNotesRows(self, a, win, body_top, content_bottom, usable),
-        .agents => try renderAgentsRows(self, a, win, body_top, content_bottom, usable),
-    }
-
-    // Bottom border.
-    {
-        var segs = std.ArrayList(vaxis.Segment).empty;
-        try segs.append(a, .{ .text = "╰", .style = border_style });
-        var cx: u32 = 0;
-        while (cx < usable) : (cx += 1) {
-            try segs.append(a, .{ .text = "─", .style = border_style });
-        }
-        try segs.append(a, .{ .text = "╯", .style = border_style });
-        _ = win.print(segs.items, .{ .row_offset = @intCast(body_bottom), .col_offset = @intCast(ft_col), .wrap = .none });
+        .files => try renderFiletreeRows(self, a, win, body_top, bottom, width - 2),
+        .notes => try renderNotesRows(self, a, win, body_top, bottom, width - 2),
+        .agents => try renderAgentsRows(self, a, win, body_top, bottom, width - 2),
     }
 }
 
@@ -2181,10 +2156,10 @@ fn renderNavigatorTabs(self: *App, a: std.mem.Allocator, win: vaxis.Window, row:
     const inactive_count: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = .{ .rgb = self.theme.bg } };
     const gap_style: vaxis.Style = .{ .bg = .{ .rgb = self.theme.bg } };
     const sep_style = chrome.separatorStyle(self.theme, .minor, .{ .rgb = self.theme.bg });
-    const border_style = chrome.panelBorderStyle(self.theme, self.focus == .navigator and self.ai.focus == .editor, .{ .rgb = self.theme.bg });
+    const border_style = chrome.separatorStyle(self.theme, .minor, .{ .rgb = self.theme.bg });
 
     var segs = std.ArrayList(vaxis.Segment).empty;
-    try segs.append(a, .{ .text = "│", .style = border_style });
+    try segs.append(a, .{ .text = " ", .style = gap_style });
 
     var used: u16 = 0;
     var ti: usize = 0;
@@ -2195,7 +2170,7 @@ fn renderNavigatorTabs(self: *App, a: std.mem.Allocator, win: vaxis.Window, row:
         // it as the demo's dim accent separator. A zero-gap fallback (only
         // when even compact badges overflow) has no separator cell.
         if (ti > 0 and used < start) {
-            try segs.append(a, .{ .text = "│", .style = sep_style });
+            try segs.append(a, .{ .text = " ", .style = sep_style });
             used += 1;
         }
         while (used < start) : (used += 1) {
@@ -2236,8 +2211,7 @@ fn renderNavigatorTabs(self: *App, a: std.mem.Allocator, win: vaxis.Window, row:
     }
 }
 
-/// Files tab: the pre-M2b1 filetree row loop unchanged (same geometry,
-/// selection, scroll window and absolute-row hint payload).
+/// Files rows share one immutable repository snapshot until the next refresh.
 fn renderFiletreeRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_top: u32, body_bottom: u32, usable: u32) !void {
     const ft_col: u32 = 0;
     const inner_left = ft_col + 1;
@@ -2273,7 +2247,10 @@ fn renderFiletreeRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_
         // ancestors, top-down. frow.depth is the number of visible
         // ancestors (the root itself is not a row).
         var anc_stack: [256]@TypeOf(node) = undefined;
-        const an = @min(frow.depth, anc_stack.len);
+        const badge = self.navigator_git.get(self.filetree_root.?.path, node.path);
+        const badge_width: u32 = if (badge != null) 3 else 0; // gap + XY
+        // Clip deep tree guides first so the branch, icon and badge fit.
+        const an = @min(frow.depth, anc_stack.len, (usable -| badge_width -| 6) / 2);
         var p = node.parent;
         var ai: usize = 0;
         while (ai < an) : (ai += 1) {
@@ -2300,32 +2277,43 @@ fn renderFiletreeRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_
         try line.appendSlice(a, if (last_sibling) "└╴" else "├╴");
         const prefix_cells: u32 = 1 + 2 * @as(u32, @intCast(an)) + 2;
 
-        // name budget in CELLS (CJK names are 2 cells/glyph)
-        const avail_name: u32 = usable -| prefix_cells -| 1 -| 1;
-        var shown = buffer.utf8.truncateWidth(node.name, avail_name);
-        const ellipsized = shown.len < node.name.len;
-        if (ellipsized and avail_name > 0) {
-            shown = buffer.utf8.truncateWidth(node.name, avail_name - 1);
-        }
-        const shown_cells = buffer.utf8.displayWidth(shown);
-        const content_cells: u32 = prefix_cells + 1 + (if (shown_cells > 0) 1 + shown_cells + @as(u32, if (ellipsized) 1 else 0) else 0);
+        const icon_cells = win.gwidth(icon.glyph);
+        const avail = usable -| badge_width -| prefix_cells -| icon_cells -| 1;
+        var fit = autil.cellFitPrefix(win, node.name, avail);
+        const ellipsized = fit.slice.len < node.name.len and avail >= win.gwidth("…");
+        if (ellipsized) fit = autil.cellFitPrefix(win, node.name, avail - win.gwidth("…"));
+        const name_cells = fit.cells + (if (ellipsized) win.gwidth("…") else 0);
+        const content_cells = prefix_cells + icon_cells + @as(u32, @intCast(if (name_cells > 0) name_cells + 1 else 0));
 
         const style: vaxis.Style = if (ri == self.filetree_sel)
             .{ .bg = .{ .rgb = self.theme.bg_sel }, .fg = .{ .rgb = self.theme.fg } }
         else
             .{ .bg = .{ .rgb = self.theme.bg }, .fg = .{ .rgb = self.theme.fg } };
 
+        const badge_rgb = if (badge) |b| switch (b.color) {
+            .modified => self.theme.git_mod,
+            .added => self.theme.git_add,
+            .deleted => self.theme.git_del,
+            .renamed => self.theme.accent_alt,
+            .conflict => self.theme.diag_error,
+            .directory => self.theme.fg_dim,
+        } else self.theme.fg;
+        var name_style = style;
+        if (badge != null) name_style.fg = .{ .rgb = theme.blend(self.theme.fg, badge_rgb, 40) };
         var segs = std.ArrayList(vaxis.Segment).empty;
         try segs.append(a, .{ .text = line.items, .style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = style.bg } });
         try segs.append(a, .{ .text = icon.glyph, .style = .{ .fg = .{ .rgb = icons.rgbOf(self.theme, icon.color) }, .bg = style.bg } });
-        if (shown_cells > 0) {
+        if (name_cells > 0) {
             try segs.append(a, .{ .text = " ", .style = style });
-            try segs.append(a, .{ .text = shown, .style = style });
+            try segs.append(a, .{ .text = fit.slice, .style = name_style });
             if (ellipsized) try segs.append(a, .{ .text = "…", .style = style });
         }
-        const pads = try a.alloc(u8, usable -| content_cells);
+        const pads = try a.alloc(u8, usable -| content_cells -| (if (badge != null) @as(u32, 2) else 0));
         @memset(pads, ' ');
         if (pads.len > 0) try segs.append(a, .{ .text = pads, .style = style });
+        if (badge) |b| {
+            try segs.append(a, .{ .text = try a.dupe(u8, &b.text), .style = .{ .fg = .{ .rgb = badge_rgb }, .bg = style.bg, .bold = true } });
+        }
         _ = win.print(segs.items, .{ .row_offset = @intCast(body_top + @as(u32, @intCast(k))), .col_offset = @intCast(inner_left), .wrap = .none });
         if (self.mouseTargetsCollecting()) {
             // Inner row rect (starts after the left border so a label never
@@ -2502,6 +2490,7 @@ fn renderAgentsRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_to
         }
     } else self.ai.thread_top = 0;
 
+    const now_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
     var k: usize = 0;
     while (k < avail) : (k += 1) {
         const idx = self.ai.thread_top + k;
@@ -2510,7 +2499,7 @@ fn renderAgentsRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_to
         const row = list_top + @as(u32, @intCast(k));
         const selected = idx == self.ai.thread_cursor;
         const bg: vaxis.Color = if (selected) .{ .rgb = self.theme.bg_sel } else base_bg;
-        const label = thread.statusLabel();
+        const label = try @import("ai.zig").threadListStatus(self, a, idx, now_ns);
         const label_cells: u32 = @intCast(buffer.utf8.displayWidth(label));
         var title_budget: u32 = usable -| 2; // dot + space
         var show_status = false;
@@ -2518,7 +2507,7 @@ fn renderAgentsRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_to
             title_budget -= label_cells + 1;
             show_status = true;
         }
-        const title = buffer.utf8.truncateWidth(thread.title, title_budget);
+        const title = buffer.utf8.truncateWidth(try @import("ai.zig").threadListTitle(self, a, idx), title_budget);
         const title_cells: u32 = @intCast(buffer.utf8.displayWidth(title));
         const dot_color = switch (thread.status) {
             .idle => self.theme.fg_faint,
@@ -2572,211 +2561,83 @@ fn renderAgentsRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, body_to
     }
 }
 
-/// Draw one bordered, solid-background rich-text popup at (start_row, col0).
-/// `text` is LSP markdown: prose lines get markdown-ish token colors, fenced
-/// ```lang blocks have their markers concealed and their body highlighted
-/// with tree-sitter. At most `max_rows` lines and `cols` cells per line.
-/// Shared by the hover/signature window and the completion documentation
-/// pane, so both get the same geometry guarantees (see hoverLineSegs).
-pub fn drawRichPopup(
-    self: *App,
-    a: std.mem.Allocator,
-    win: vaxis.Window,
-    md: []const u8,
-    start_row: u32,
-    col0: u32,
-    max_rows: u32,
-    cols: u32,
-    as_markdown: bool,
-) !void {
-    // Height = number of source lines, capped: a huge hover never covers
-    // the buffer and a small one does not leave blank rows.
-    var rows: u32 = 1;
-    for (md) |c| {
-        if (c == '\n') rows += 1;
+/// Automatic signatureHelp contains a literal label. Bound it to six lines
+/// and let the same pane layout as K decide which side of the caret fits.
+fn drawSignature(self: *App, win: vaxis.Window, text: []const u8, pane: completion_layout.Rect, cursor_row: u32, anchor_col: u32) void {
+    var rows: [6][]const u8 = undefined;
+    var n: u32 = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (n < rows.len) : (n += 1) rows[n] = lines.next() orelse break;
+    const layout = hover_layout.plan(pane, cursor_row, anchor_col, n, 60);
+    if (layout.visible_rows == 0) return;
+    const rect = layout.rect;
+    const bg: vaxis.Color = .{ .rgb = self.theme.bg_float };
+    const inner = win.child(.{
+        .x_off = @intCast(rect.col),
+        .y_off = @intCast(rect.row),
+        .width = @intCast(rect.width),
+        .height = @intCast(rect.height),
+        .border = .{ .where = .all, .style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = bg } },
+    });
+    inner.fill(.{ .style = .{ .bg = bg } });
+    for (rows[0..layout.visible_rows], 0..) |line, row| {
+        const fit = autil.cellFitPrefix(inner, line, inner.width);
+        const segs = [_]vaxis.Segment{.{ .text = fit.slice, .style = .{ .fg = .{ .rgb = self.theme.fg }, .bg = bg } }};
+        _ = inner.print(&segs, .{ .row_offset = @intCast(row), .wrap = .none });
     }
-    rows = @min(rows, max_rows);
-    const border_style: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = .{ .rgb = self.theme.bg_float } };
-    const border = "│";
-    const tl = "╭";
-    const tr = "╮";
-    const bl = "╰";
-    const br = "╯";
-    // top border
-    {
-        const seg = [_]vaxis.Segment{
-            .{ .text = tl, .style = border_style },
-            .{ .text = "─", .style = border_style },
-        };
-        _ = win.print(&seg, .{ .row_offset = @intCast(start_row), .col_offset = @intCast(col0), .wrap = .none });
-        var cx: u32 = 1;
-        while (cx <= cols) : (cx += 1) {
-            const hseg = [_]vaxis.Segment{.{
-                .text = "─",
-                .style = border_style,
-            }};
-            _ = win.print(&hseg, .{ .row_offset = @intCast(start_row), .col_offset = @intCast(col0 + cx), .wrap = .none });
+}
+
+/// Natural width is capped by the pane, but short hover payloads do not
+/// become a mostly empty 80-column panel. Measure rendered link labels and
+/// hide fence markers before spending columns on their transport syntax.
+fn hoverDocumentColumns(self: *App, a: std.mem.Allocator, win: vaxis.Window, text: []const u8, pane: completion_layout.Rect) !u32 {
+    var natural: u32 = 0;
+    var lines = std.mem.splitScalar(u8, hover_layout.bytePrefix(text, 256 * 1024), '\n');
+    var fenced = false;
+    while (lines.next()) |line| {
+        if (self.nav_hover_markdown and autil.isFenceLine(line) != null) {
+            fenced = !fenced;
+            continue;
         }
-        const rseg = [_]vaxis.Segment{.{
-            .text = tr,
-            .style = border_style,
-        }};
-        _ = win.print(&rseg, .{ .row_offset = @intCast(start_row), .col_offset = @intCast(col0 + cols + 1), .wrap = .none });
+        const shown = if (self.nav_hover_markdown and !fenced) try hover_layout.readableLinks(a, line) else line;
+        natural = @max(natural, @as(u32, @intCast(autil.cellWidth(win, shown))));
+        if (natural >= 80) break;
     }
-    // Split the text into up to rows lines; fence off ```lang
-    // code blocks and syntax-highlight their content with
-    // tree-sitter (hoverCodeLineSegs); prose lines get markdown-
-    // ish token colors (hoverLineSegs). Fence lines render dim.
-    // Every cell keeps bg_float — the panel stays a solid block.
-    const HoverBlock = struct {
-        start: usize,
-        end: usize, // line indices, end exclusive
-        lang: ?[]const u8,
-        text: []u8, // lines joined with '\n' (arena)
-        offsets: []u32, // byte offset of each line in text
-        spans: []syntax.Span, // merged spans over text
-    };
-    var lines = std.ArrayList([]const u8).empty;
-    var kinds = std.ArrayList(u8).empty; // 0 prose, 1 fence, 2 code
-    var blocks = std.ArrayList(HoverBlock).empty;
-    {
-        var remaining = md;
-        var r: u32 = 0;
-        var in_fence: ?[]const u8 = null;
-        var block_start: usize = 0;
-        while (r < rows) : (r += 1) {
-            const nl = std.mem.indexOfScalar(u8, remaining, '\n');
-            const line_len = if (nl) |i| i else remaining.len;
-            try lines.append(a, remaining[0..line_len]);
-            if (in_fence == null) {
-                if (as_markdown) if (autil.isFenceLine(remaining[0..line_len])) |flang| {
-                    try kinds.append(a, 1);
-                    in_fence = flang;
-                    block_start = lines.items.len;
-                } else {
-                    try kinds.append(a, 0);
-                } else {
-                    try kinds.append(a, 0);
-                }
-            } else {
-                if (autil.isFenceLine(remaining[0..line_len]) != null) {
-                    try kinds.append(a, 1);
-                    try blocks.append(a, .{ .start = block_start, .end = lines.items.len, .lang = in_fence, .text = &.{}, .offsets = &.{}, .spans = &.{} });
-                    in_fence = null;
-                } else {
-                    try kinds.append(a, 2);
-                }
-            }
-            if (nl) |i| {
-                remaining = remaining[@min(i + 1, remaining.len)..];
-            } else {
-                remaining = remaining[remaining.len..];
-            }
-        }
-        if (in_fence != null) {
-            try blocks.append(a, .{ .start = block_start, .end = lines.items.len, .lang = in_fence, .text = &.{}, .offsets = &.{}, .spans = &.{} });
-        }
+    return hover_layout.columns(pane, natural);
+}
+
+fn drawHoverDocument(self: *App, a: std.mem.Allocator, win: vaxis.Window, text: []u8, pane: completion_layout.Rect, cursor_row: u32, cursor_col: u32) !void {
+    self.nav_hover_visible_rows = 0;
+    self.nav_hover_scroll_max = 0;
+    const cols = try hoverDocumentColumns(self, a, win, text, pane);
+    if (cols == 0) return;
+    // Borrowed adapter: no deinit, because nav_hover_text owns the payload.
+    const item = lsp_nav.CompletionItem{ .label = @constCast(""), .doc = text, .doc_kind = if (self.nav_hover_markdown) .markdown else .plaintext };
+    const rows = try buildRichDocRows(self, a, win, &item, cols, .{ .max_rows = 2048, .max_bytes = 256 * 1024 });
+    const layout = hover_layout.plan(pane, cursor_row, cursor_col, @intCast(rows.len), cols);
+    self.nav_hover_visible_rows = layout.visible_rows;
+    self.nav_hover_scroll_max = layout.scroll_max;
+    self.nav_hover_scroll = @min(self.nav_hover_scroll, layout.scroll_max);
+    if (layout.visible_rows == 0) return;
+    const rect = layout.rect;
+    const outer = win.child(.{ .x_off = @intCast(rect.col), .y_off = @intCast(rect.row), .width = @intCast(rect.width), .height = @intCast(rect.height) });
+    const style: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_faint }, .bg = .{ .rgb = self.theme.bg_float } };
+    outer.fill(.{ .style = .{ .bg = .{ .rgb = self.theme.bg_float } } });
+    for (0..rect.width) |c| {
+        outer.writeCell(@intCast(c), 0, .{ .char = .{ .grapheme = if (c == 0) "╭" else if (c + 1 == rect.width) "╮" else "─", .width = 1 }, .style = style });
+        outer.writeCell(@intCast(c), @intCast(rect.height - 1), .{ .char = .{ .grapheme = if (c == 0) "╰" else if (c + 1 == rect.width) "╯" else "─", .width = 1 }, .style = style });
     }
-    // Build each block: joined text, per-line byte offsets, and
-    // merged tree-sitter spans (all arena — the highlighter lives
-    // only for this frame). The fence language wins; a bare or
-    // unknown fence falls back to the current file's language.
-    for (blocks.items) |*blk| {
-        if (blk.start >= blk.end) continue;
-        var text = std.ArrayList(u8).empty;
-        var offsets = std.ArrayList(u32).empty;
-        var bli = blk.start;
-        while (bli < blk.end) : (bli += 1) {
-            try offsets.append(a, @intCast(text.items.len));
-            try text.appendSlice(a, lines.items[bli]);
-            try text.append(a, '\n');
-        }
-        blk.text = try text.toOwnedSlice(a);
-        blk.offsets = try offsets.toOwnedSlice(a);
-        var hl: ?syntax.Highlighter = null;
-        if (blk.lang) |l| {
-            if (l.len > 0) {
-                if (syntax.languageFor(l)) |ln| hl = syntax.Highlighter.init(a, ln) catch null;
-            }
-        }
-        if (hl == null) {
-            const ft = autil.filetypeOf(self.cur().path);
-            if (syntax.languageFor(ft)) |ln| hl = syntax.Highlighter.init(a, ln) catch null;
-        }
-        if (hl) |*h| {
-            defer h.deinit();
-            h.reparse(blk.text) catch {};
-            var raw = std.ArrayList(syntax.Span).empty;
-            h.spansInRange(0, @intCast(blk.text.len), a, &raw) catch {};
-            var merged = std.ArrayList(syntax.Span).empty;
-            for (raw.items) |sp| {
-                while (merged.items.len > 0) {
-                    var last = &merged.items[merged.items.len - 1];
-                    if (sp.start >= last.end) break; // disjoint
-                    if (sp.start <= last.start) {
-                        _ = merged.pop(); // covered wholly
-                        continue;
-                    }
-                    last.end = sp.start; // later span wins
-                    break;
-                }
-                try merged.append(a, sp);
-            }
-            blk.spans = try merged.toOwnedSlice(a);
-        }
-    }
-    // Render each row: code lines use their block's spans, fence
-    // lines dim, prose lines the markdown tokenizer.
-    var r: u32 = 0;
-    var cur_block: usize = 0;
-    while (r < rows) : (r += 1) {
-        const line = lines.items[r];
-        var inner: []vaxis.Segment = undefined;
-        switch (kinds.items[r]) {
-            1 => inner = try self.hoverBlankSegs(a, cols),
-            2 => {
-                while (cur_block < blocks.items.len and blocks.items[cur_block].end <= r) cur_block += 1;
-                if (cur_block < blocks.items.len and blocks.items[cur_block].start <= r) {
-                    const blk = &blocks.items[cur_block];
-                    const bi = r - blk.start;
-                    const ls = blk.offsets[bi];
-                    const shown = buffer.utf8.truncateWidth(line, cols);
-                    inner = try self.hoverCodeLineSegs(a, blk.text, ls, ls + @as(u32, @intCast(shown.len)), blk.spans, cols);
-                } else {
-                    inner = try self.hoverLineSegs(a, line, cols);
-                }
-            },
-            else => inner = if (as_markdown)
-                try self.hoverLineSegs(a, line, cols)
-            else
-                try self.hoverPlainLineSegs(a, line, cols),
-        }
+    for (0..layout.visible_rows) |row| {
         var segs = std.ArrayList(vaxis.Segment).empty;
-        try segs.append(a, .{ .text = border, .style = border_style });
-        try segs.appendSlice(a, inner);
-        try segs.append(a, .{ .text = border, .style = border_style });
-        _ = win.print(segs.items, .{ .row_offset = @intCast(start_row + 1 + r), .col_offset = @intCast(col0), .wrap = .none });
+        try segs.append(a, .{ .text = "│", .style = style });
+        try segs.appendSlice(a, rows[self.nav_hover_scroll + row]);
+        try segs.append(a, .{ .text = "│", .style = style });
+        _ = outer.print(segs.items, .{ .row_offset = @intCast(row + 1), .wrap = .none });
     }
-    // bottom border
-    {
-        const bseg = [_]vaxis.Segment{.{
-            .text = bl,
-            .style = border_style,
-        }};
-        _ = win.print(&bseg, .{ .row_offset = @intCast(start_row + 1 + rows), .col_offset = @intCast(col0), .wrap = .none });
-        var cx: u32 = 1;
-        while (cx <= cols) : (cx += 1) {
-            const hseg = [_]vaxis.Segment{.{
-                .text = "─",
-                .style = border_style,
-            }};
-            _ = win.print(&hseg, .{ .row_offset = @intCast(start_row + 1 + rows), .col_offset = @intCast(col0 + cx), .wrap = .none });
-        }
-        const rseg = [_]vaxis.Segment{.{
-            .text = br,
-            .style = border_style,
-        }};
-        _ = win.print(&rseg, .{ .row_offset = @intCast(start_row + 1 + rows), .col_offset = @intCast(col0 + cols + 1), .wrap = .none });
+    if (layout.scroll_max > 0) {
+        const footer = try std.fmt.allocPrint(a, " {d}-{d}/{d}  ^F/^B ", .{ self.nav_hover_scroll + 1, self.nav_hover_scroll + layout.visible_rows, rows.len });
+        const n = @min(footer.len, cols);
+        for (0..n) |i| outer.writeCell(@intCast(i + 1), @intCast(rect.height - 1), .{ .char = .{ .grapheme = footer[i .. i + 1], .width = 1 }, .style = style });
     }
 }
 
@@ -2837,8 +2698,8 @@ pub fn drawEditorFocusFrame(self: *App, win: vaxis.Window) void {
     // Status band is the last row; the frame's bottom rule sits directly
     // above it. With the demo inset this is the first cell the content gave
     // up, not an overlay on top of a source row.
-    const bottom: u32 = height - status_row_count - self.frameBottomInset();
-    const left: u32 = self.contentCol() -| self.frameSideInset();
+    const bottom: u32 = height - status_row_count - self.frameInset();
+    const left: u32 = self.contentCol() -| self.frameInset();
     // The reading surface is [contentCol, contentCol+editorAreaWidth); the
     // right rule takes the first cell after it. With the demo side inset that
     // column equals aiEditorWidth - 1, exactly the one column content gave up.
@@ -2927,6 +2788,7 @@ pub fn drawBufferTabPlan(
     win: vaxis.Window,
     label_row: u32,
     origin: u32,
+    pane_win: usize,
     p: tabstrip.Plan,
     buf_map: []const usize,
 ) !void {
@@ -3023,7 +2885,7 @@ pub fn drawBufferTabPlan(
         }
         if (self.mouseTargetsCollecting()) {
             // The select target starts at the icon so the hint label covers
-            // the tab's identity, not its two-cell left padding. The close
+            // the tab's identity, not its one-cell left padding. The close
             // cell is its own target, wired to the SAME close-buffer path as
             // the keyboard commands.
             if (!dashboard and slot.width > tabstrip.pad_left) {
@@ -3032,7 +2894,7 @@ pub fn drawBufferTabPlan(
                     .col = tab_x + tabstrip.pad_left,
                     .width = slot.width -| tabstrip.pad_left,
                     .height = 1,
-                }, .{ .buffer_select = buf_idx });
+                }, .{ .pane_buffer_select = .{ .win = pane_win, .buffer = buf_idx } });
             }
             if (slot.closeable) {
                 self.addHintTarget(.{
@@ -3043,60 +2905,6 @@ pub fn drawBufferTabPlan(
                 }, .{ .buffer_close = buf_idx });
             }
         }
-    }
-}
-
-/// Shared editor context row. It describes only the focused pane, which keeps
-/// horizontal and vertical splits on one predictable row without duplicating
-/// cursors or inventing per-pane request context.
-fn drawEditorContext(
-    self: *App,
-    a: std.mem.Allocator,
-    win: vaxis.Window,
-    row: u32,
-    col: u32,
-    width: u32,
-    cursor_line: u32,
-    cursor_col: u32,
-) !void {
-    if (width == 0) return;
-    const base = chrome.surfaceStyle(self.theme);
-    fillStripRow(win, row, col, width, base.bg);
-
-    const raw_path = tabstrip.contextPath(self.cur().path, self.project_root);
-    // Absolute paths (no project root) keep one parent fragment; the full
-    // path no longer competes with the status line.
-    const path = if (raw_path.len > 0 and raw_path[0] == '/')
-        tabstrip.displayName(self.cur().path, true)
-    else
-        raw_path;
-    const cursor = try std.fmt.allocPrint(a, "L{d}:C{d}", .{ cursor_line + 1, cursor_col });
-    const right = try std.fmt.allocPrint(a, "{s}  {s}", .{ cursor, tabstrip.ask_agent_hint });
-    const right_cells: u32 = @intCast(autil.cellWidth(win, right));
-    const dim: vaxis.Style = .{ .fg = .{ .rgb = self.theme.fg_dim }, .bg = base.bg };
-
-    if (right_cells + 2 < width) {
-        const path_budget = width - right_cells - 2;
-        var shown = path;
-        if (autil.cellWidth(win, path) > path_budget) {
-            const fit = autil.cellFitPrefix(win, path, path_budget -| 1);
-            shown = if (path_budget > 1)
-                try std.fmt.allocPrint(a, "{s}{s}", .{ fit.slice, tabstrip.ellipsis })
-            else
-                fit.slice;
-        }
-        const path_seg = [_]vaxis.Segment{.{ .text = shown, .style = dim }};
-        _ = win.print(&path_seg, .{ .row_offset = @intCast(row), .col_offset = @intCast(col), .wrap = .none });
-        const right_seg = [_]vaxis.Segment{.{ .text = right, .style = base }};
-        _ = win.print(&right_seg, .{
-            .row_offset = @intCast(row),
-            .col_offset = @intCast(col + width - right_cells),
-            .wrap = .none,
-        });
-    } else {
-        const shown = autil.cellFitPrefix(win, right, width);
-        const seg = [_]vaxis.Segment{.{ .text = shown.slice, .style = base }};
-        _ = win.print(&seg, .{ .row_offset = @intCast(row), .col_offset = @intCast(col), .wrap = .none });
     }
 }
 
@@ -3210,17 +3018,16 @@ fn completionLiteralRow(self: *App, a: std.mem.Allocator, win: vaxis.Window, tex
     return segs.toOwnedSlice(a);
 }
 
-/// One chunk of code/signature, syntax-highlighted in `lang` (falling back to
-/// the buffer language). Unknown languages stay plain fg rather than inventing
-/// token colors.
-fn completionCodeRow(self: *App, a: std.mem.Allocator, win: vaxis.Window, text: []const u8, lang: []const u8, width: u32) ![]vaxis.Segment {
-    _ = win;
-    var spans: []syntax.Span = &.{};
+/// Highlight one complete documentation code block with ONE tree-sitter
+/// Highlighter. The old per-line `completionCodeRow` created a parser/query/
+/// tree for every wrapped line, turning a 160-line fenced block into 160
+/// native parsers per frame (a multi-second stall on completion docs).
+fn completionBlockSpans(self: *App, a: std.mem.Allocator, text: []const u8, lang: []const u8) ![]syntax.Span {
     var hl: ?syntax.Highlighter = null;
-    if (syntax.languageFor(lang)) |ln| hl = syntax.Highlighter.init(a, ln) catch null;
+    if (syntax.languageFor(lang)) |ln| hl = self.newHighlighter(ln) catch null;
     if (hl == null) {
         const ft = autil.filetypeOf(self.cur().path);
-        if (syntax.languageFor(ft)) |ln| hl = syntax.Highlighter.init(a, ln) catch null;
+        if (syntax.languageFor(ft)) |ln| hl = self.newHighlighter(ln) catch null;
     }
     if (hl) |*h| {
         // Parser/query/tree/cursor are native resources: freeing the frame
@@ -3243,20 +3050,88 @@ fn completionCodeRow(self: *App, a: std.mem.Allocator, win: vaxis.Window, text: 
             }
             try merged.append(a, sp);
         }
-        spans = try merged.toOwnedSlice(a);
+        return merged.toOwnedSlice(a);
     }
-    return self.hoverCodeLineSegs(a, text, 0, @intCast(text.len), spans, width);
+    return &.{};
+}
+
+/// One code row sliced out of a pre-highlighted block.
+fn completionCodeRowFromBlock(
+    self: *App,
+    a: std.mem.Allocator,
+    win: vaxis.Window,
+    block_text: []const u8,
+    line_start: u32,
+    line_end: u32,
+    spans: []const syntax.Span,
+    width: u32,
+) ![]vaxis.Segment {
+    _ = win;
+    return self.hoverCodeLineSegs(a, block_text, line_start, line_end, spans, width);
+}
+
+/// Append rows for one fenced code block (already collected as lines) using a
+/// single highlighter. Returns false when the row cap was reached.
+fn appendFencedBlockRows(
+    self: *App,
+    a: std.mem.Allocator,
+    win: vaxis.Window,
+    rows: *std.ArrayList([]vaxis.Segment),
+    lines: *std.ArrayList([]const u8),
+    lang: []const u8,
+    width: u32,
+    max_rows: usize,
+) !bool {
+    if (lines.items.len == 0) return true;
+    var block = std.ArrayList(u8).empty;
+    // Do NOT deinit `block` here: the returned segment text slices reference
+    // this buffer and are drawn after this helper returns. The frame arena
+    // owns it until the frame ends (freeing it can rewind the arena and let
+    // later row allocations overwrite the text). `offsets` only holds numbers.
+    var offsets = std.ArrayList(u32).empty;
+    defer offsets.deinit(a);
+    for (lines.items) |line| {
+        try offsets.append(a, @intCast(block.items.len));
+        try block.appendSlice(a, line);
+        try block.append(a, '\n');
+    }
+    const spans = try completionBlockSpans(self, a, block.items, lang);
+    for (lines.items, offsets.items) |line, off| {
+        const chunks = try wrapCompletionLine(a, win, line, width);
+        for (chunks) |chunk| {
+            if (rows.items.len >= max_rows) return false;
+            const chunk_off = off + @as(u32, @intCast(@intFromPtr(chunk.ptr) - @intFromPtr(line.ptr)));
+            try rows.append(a, try completionCodeRowFromBlock(
+                self,
+                a,
+                win,
+                block.items,
+                chunk_off,
+                chunk_off + @as(u32, @intCast(chunk.len)),
+                spans,
+                width,
+            ));
+        }
+    }
+    return true;
 }
 
 /// Build the wrapped display rows for the completion documentation popup:
 /// syntax-highlighted signature header, divider, then Markdown/plaintext
 /// body. Returns a slice of rows, each exactly `width` cells wide.
-fn buildCompletionDocRows(
+const RichDocLimits = struct { max_rows: usize = 256, max_bytes: usize = 64 * 1024 };
+
+fn buildCompletionDocRows(self: *App, a: std.mem.Allocator, win: vaxis.Window, item: *const lsp_nav.CompletionItem, width: u32) ![]const []vaxis.Segment {
+    return buildRichDocRows(self, a, win, item, width, .{});
+}
+
+fn buildRichDocRows(
     self: *App,
     a: std.mem.Allocator,
     win: vaxis.Window,
     item: *const lsp_nav.CompletionItem,
     width: u32,
+    limits: RichDocLimits,
 ) ![]const []vaxis.Segment {
     var rows = std.ArrayList([]vaxis.Segment).empty;
     if (width == 0) return rows.toOwnedSlice(a);
@@ -3274,10 +3149,25 @@ fn buildCompletionDocRows(
     const has_body = item.doc != null and item.doc.?.len > 0;
 
     if (sig) |sig_text| {
+        const sig_spans = try completionBlockSpans(self, a, sig_text, ft);
         var sig_lines = std.mem.splitScalar(u8, sig_text, '\n');
+        var line_off: u32 = 0;
         while (sig_lines.next()) |line| {
             const chunks = try wrapCompletionLine(a, win, line, width);
-            for (chunks) |chunk| try rows.append(a, try completionCodeRow(self, a, win, chunk, ft, width));
+            for (chunks) |chunk| {
+                const chunk_off = line_off + @as(u32, @intCast(@intFromPtr(chunk.ptr) - @intFromPtr(line.ptr)));
+                try rows.append(a, try completionCodeRowFromBlock(
+                    self,
+                    a,
+                    win,
+                    sig_text,
+                    chunk_off,
+                    chunk_off + @as(u32, @intCast(chunk.len)),
+                    sig_spans,
+                    width,
+                ));
+            }
+            line_off += @as(u32, @intCast(line.len)) + 1;
         }
         if (has_body) {
             // Divider between signature and prose; the signature is not lost
@@ -3291,19 +3181,18 @@ fn buildCompletionDocRows(
     }
 
     if (has_body) {
-        var body = item.doc.?;
-        if (body.len > 64 * 1024) {
-            body = body[0 .. 64 * 1024];
-            while (body.len > 0 and (body[body.len - 1] & 0xC0) == 0x80) body = body[0 .. body.len - 1];
-        }
+        var body: []const u8 = item.doc.?;
+        body = hover_layout.bytePrefix(body, limits.max_bytes);
         var in_fence: ?[]const u8 = null;
+        var fence_lines = std.ArrayList([]const u8).empty;
+        defer fence_lines.deinit(a);
         var line_it = std.mem.splitScalar(u8, body, '\n');
         // Bound per-frame layout work for pathological docs; 256 wrapped
         // rows is far more than the pane can show, and the pane still
         // scrolls through all of it.
         var truncated_rows = false;
-        while (line_it.next()) |raw_line| {
-            if (rows.items.len >= 256) {
+        body_lines: while (line_it.next()) |raw_line| {
+            if (rows.items.len >= limits.max_rows) {
                 truncated_rows = true;
                 break;
             }
@@ -3313,6 +3202,12 @@ fn buildCompletionDocRows(
                     if (in_fence == null) {
                         in_fence = lang;
                     } else {
+                        // Closing fence: highlight the whole block once.
+                        if (!try appendFencedBlockRows(self, a, win, &rows, &fence_lines, in_fence.?, width, limits.max_rows)) {
+                            truncated_rows = true;
+                            break;
+                        }
+                        fence_lines.clearRetainingCapacity();
                         in_fence = null;
                     }
                     // Fence markers are concealed: keep a blank row so the
@@ -3320,21 +3215,36 @@ fn buildCompletionDocRows(
                     try rows.append(a, try completionLiteralRow(self, a, win, "", width, .{ .bg = .{ .rgb = self.theme.bg_float } }));
                     continue;
                 }
-                if (in_fence) |lang| {
-                    const chunks = try wrapCompletionLine(a, win, line, width);
-                    for (chunks) |chunk| try rows.append(a, try completionCodeRow(self, a, win, chunk, lang, width));
+                if (in_fence != null) {
+                    try fence_lines.append(a, line);
                     continue;
                 }
-                const chunks = try wrapCompletionWords(a, win, line, width);
-                for (chunks) |chunk| try rows.append(a, try self.hoverLineSegs(a, chunk, width));
+                const readable = try hover_layout.readableLinks(a, line);
+                const chunks = try wrapCompletionWords(a, win, readable, width);
+                for (chunks) |chunk| {
+                    if (rows.items.len >= limits.max_rows) {
+                        truncated_rows = true;
+                        break :body_lines;
+                    }
+                    try rows.append(a, try self.hoverLineSegs(a, chunk, width));
+                }
                 continue;
             }
             // plaintext: preserve literal stars/backticks; word-wrap only at
             // spaces so prose stays readable.
             const chunks = try wrapCompletionWords(a, win, line, width);
-            for (chunks) |chunk| try rows.append(a, try completionLiteralRow(self, a, win, chunk, width, base));
+            for (chunks) |chunk| {
+                if (rows.items.len >= limits.max_rows) {
+                    truncated_rows = true;
+                    break :body_lines;
+                }
+                try rows.append(a, try completionLiteralRow(self, a, win, chunk, width, base));
+            }
         }
-        if (item.doc.?.len > 64 * 1024 or truncated_rows) {
+        if (in_fence) |lang| {
+            if (!try appendFencedBlockRows(self, a, win, &rows, &fence_lines, lang, width, limits.max_rows)) truncated_rows = true;
+        }
+        if (item.doc.?.len > limits.max_bytes or truncated_rows) {
             try rows.append(a, try completionLiteralRow(self, a, win, "… documentation truncated", width, dim));
         }
     } else if (sig == null) {
@@ -3354,48 +3264,35 @@ fn buildCompletionDocRows(
 /// cursorline/band surfaces. Segments that are not verbatim slices of the
 /// line (expanded tabs, concealed markdown, virtual text) are left alone:
 /// highlight is visual only and never changes bytes or columns.
-fn applySearchHighlight(self: *App, a: std.mem.Allocator, segs: *std.ArrayList(vaxis.Segment), text: []const u8, cursor_off: u32, cursor_line: bool) !void {
-    if (!self.search_hl_active) return;
-    const q = self.last_search orelse return;
-    if (q.len == 0 or text.len < q.len) return;
-    const Range = struct { start: usize, end: usize };
-    var ranges: [128]Range = undefined;
-    var n: usize = 0;
-    var from: usize = 0;
-    while (from + q.len <= text.len and n < ranges.len) {
-        const idx = std.mem.indexOfPos(u8, text, from, q) orelse break;
-        ranges[n] = .{ .start = idx, .end = idx + q.len };
-        n += 1;
-        from = idx + q.len;
-    }
-    if (n == 0) return;
-    var current: ?Range = null;
-    if (cursor_line) {
-        for (ranges[0..n]) |r| {
-            if (cursor_off >= r.start and cursor_off < r.end) {
-                current = r;
-                break;
-            }
-        }
-    }
+fn applySearchHighlight(self: *App, a: std.mem.Allocator, segs: *std.ArrayList(vaxis.Segment), text: []const u8, index: *const @import("../editor/search.zig").Index, line_start: u32, cursor: ?u32) !void {
+    const q = index.query orelse return;
+    if (q.len == 0) return;
+    var first = index.lowerBound(line_start);
+    if (first > 0 and @as(u64, index.starts.items[first - 1]) + q.len > line_start) first -= 1;
+    const last = index.lowerBound(line_start + @as(u32, @intCast(text.len)));
+    const hits = index.starts.items[first..last];
+    if (hits.len == 0) return;
     const sel_bg = self.theme.bg_sel;
     const match_bg = theme.searchBg(self.theme, .match).?;
     const current_bg = theme.searchBg(self.theme, .current).?;
     var out = std.ArrayList(vaxis.Segment).empty;
-    // The first two segments are gutter number + separator: never tint them.
     var si: usize = 0;
     while (si < segs.items.len and si < 2) : (si += 1) try out.append(a, segs.items[si]);
-    var scan: usize = 0;
+    var ri: usize = 0;
     while (si < segs.items.len) : (si += 1) {
         const seg = segs.items[si];
         if (seg.text.len == 0) continue;
-        const at = std.mem.indexOfPos(u8, text, scan, seg.text) orelse {
+        // Only borrowed source slices have document coordinates. Searching
+        // for equal bytes would mistake an inlay label for later source text.
+        const base = @intFromPtr(text.ptr);
+        const ptr = @intFromPtr(seg.text.ptr);
+        if (ptr < base or ptr - base > text.len or seg.text.len > text.len - (ptr - base)) {
             try out.append(a, seg);
             continue;
-        };
-        scan = at + seg.text.len;
+        }
+        const at = ptr - base;
         const keep_sel = switch (seg.style.bg) {
-            .rgb => |rgb| rgb[0] == sel_bg[0] and rgb[1] == sel_bg[1] and rgb[2] == sel_bg[2],
+            .rgb => |rgb| std.mem.eql(u8, &rgb, &sel_bg),
             else => false,
         };
         if (keep_sel) {
@@ -3405,26 +3302,20 @@ fn applySearchHighlight(self: *App, a: std.mem.Allocator, segs: *std.ArrayList(v
         var pos = at;
         const end = at + seg.text.len;
         while (pos < end) {
+            const abs = @as(u64, line_start) + pos;
+            while (ri < hits.len and @as(u64, hits[ri]) + q.len <= abs) ri += 1;
             var next = end;
-            var bg: ?theme.Rgb = null;
-            for (ranges[0..n]) |r| {
-                if (r.end <= pos) continue;
-                if (r.start >= next) {
-                    if (next == end and r.start < next) next = r.start;
-                    continue;
-                }
-                if (r.start > pos and r.start < next) next = r.start;
-                if (pos >= r.start and pos < r.end) {
-                    bg = if (current != null and current.?.start == r.start and current.?.end == r.end)
-                        current_bg
-                    else
-                        match_bg;
-                    if (r.end <= next) next = r.end;
+            var style = seg.style;
+            if (ri < hits.len) {
+                const hit = hits[ri];
+                if (abs < hit) {
+                    next = @min(next, hit - line_start);
+                } else {
+                    next = @min(next, @as(usize, hit) + q.len - line_start);
+                    const current = if (cursor) |c| c >= hit and @as(u64, c) < @as(u64, hit) + q.len else false;
+                    style.bg = .{ .rgb = if (current) current_bg else match_bg };
                 }
             }
-            if (next <= pos) next = pos + 1;
-            var style = seg.style;
-            if (bg) |c| style.bg = .{ .rgb = c };
             try out.append(a, .{ .text = seg.text[pos - at .. next - at], .style = style });
             pos = next;
         }
@@ -3433,6 +3324,8 @@ fn applySearchHighlight(self: *App, a: std.mem.Allocator, segs: *std.ArrayList(v
 }
 
 pub fn render(self: *App) !void {
+    self.mermaid.frame += 1;
+    try table_cell_ui.check(self);
     // Final safeguard for focus changes outside input dispatch. Event
     // boundaries already synchronize before subsequent input can request
     // a new hint in that focus.
@@ -3461,6 +3354,12 @@ pub fn render(self: *App) !void {
     // branch) unless mouse reporting is enabled; the same registrations that
     // feed hint labels also feed hit-testing on mouse frames.
     self.beginMouseFrame(height, win.width);
+    if (self.review.open) {
+        hideInactiveMarkdownImages(self);
+        win.hideCursor();
+        try @import("git_review_render.zig").draw(self, a, win);
+        return self.vx.render(self.tty.writer());
+    }
     if (height <= status_row_count) return;
     // One timestamp for every animated element this frame (streaming dots,
     // tool spinners, badge flash). Idle frames compute it but draw nothing
@@ -3472,8 +3371,7 @@ pub fn render(self: *App) !void {
     // Content area rows: below the buffer labels/context, above the status
     // band. The strip's rows are real layout rows, so the cursor/viewport
     // math below can never paint into them.
-    const bar_rows = self.tabBarRows(a);
-    const content_top = self.contentTop(a);
+    const content_top = self.editorContentTop(a);
     const content_rows = self.editorContentRows(a);
 
     // Clamp the focused window's cursor/viewport BEFORE any lineOf /
@@ -3483,146 +3381,60 @@ pub fn render(self: *App) !void {
     // piece_table.lineOf asserts pos <= len in Debug builds.
     const fw = &self.windows.items[self.current_win];
     if (fw.cursor > self.cur().pt.len()) fw.cursor = self.cur().pt.len();
-    if (fw.view_top > self.cur().pt.lineCount() -| 1) fw.view_top = self.cur().pt.lineCount() -| 1;
+    fw.view_top = self.cur().pt.clampLine(fw.view_top);
 
     const cursor_line = self.cur().pt.lineOf(self.curCursor().*);
-    const line_count = self.cur().pt.lineCount();
-    // Document column for user-facing position text: display cells of the
-    // source line prefix (tabs expanded, wide graphemes counted), WITHOUT
-    // inlay hints, blame ghosts or soft-wrap row numbers. Internal byte,
-    // UTF-16 and screen coordinates keep their own semantics.
-    const status_col = self.lineCellCol(win, cursor_line, self.curCursor().*);
-    // relative-number gutter: computed once per frame, reused by the
-    // cursor offset, mc highlight and easymotion labels
-    const gutter = self.gutterWidth(line_count);
-
-    // Label layers followed by one focused-editor context row. Vertical
-    // splits share a label row; overlapping pane spans keep separate layers.
-    // Inside the #10 demo frame the strip is inset like the editor: the
-    // border owns the outermost row/columns, tabs and context stay inside.
-    const strip_top = self.frameTopInset();
-    const strip_col = self.contentCol();
-    const strip_right = self.aiEditorWidth() -| self.frameSideInset();
-    const strip_w = strip_right -| strip_col;
-    const strip_bg = chrome.bandStyle(self.theme).bg;
-    const label_rows = bar_rows - 1;
-    const context_row = bar_rows - 1;
-    if (strip_w > 0) {
-        var label_r: u32 = 0;
-        while (label_r < label_rows and label_r < height) : (label_r += 1) {
-            fillStripRow(win, strip_top + label_r, strip_col, strip_w, strip_bg);
+    // Each pane owns one row immediately above its source. Hidden buffers
+    // keep their last pane; a buffer shown in several panes has one tab,
+    // with the focused pane taking ownership. No header can spill into a
+    // neighboring split, even when its filename is long.
+    const tab_layout = try self.layoutWindows(a, content_top, content_rows, self.contentCol(), self.editorAreaWidth());
+    const tab_specs = try a.alloc(tabstrip.Spec, self.buffers.items.len);
+    const tab_bufs = try a.alloc(usize, self.buffers.items.len);
+    for (tab_layout.leaves) |lr| {
+        if (lr.header_rows == 0 or lr.width == 0) continue;
+        const label_row = lr.row - lr.header_rows;
+        fillStripRow(win, label_row, lr.col, lr.width, chrome.bandStyle(self.theme).bg);
+        const own = self.windows.items[lr.win].buf;
+        var n: usize = 0;
+        for (self.buffers.items, 0..) |*buf, bi| {
+            var owner = @min(buf.last_win, self.windows.items.len - 1);
+            for (self.windows.items, 0..) |w, wi| {
+                if (w.buf == bi) {
+                    owner = wi;
+                    break;
+                }
+            }
+            if (self.windows.items[self.current_win].buf == bi) owner = self.current_win;
+            if (owner != lr.win) continue;
+            tab_specs[n] = .{
+                .name_cells = @intCast(autil.cellWidth(win, bufferTabName(self, buf))),
+                .dirty = buf.dirty,
+                .active = bi == own,
+                .closeable = self.buffers.items.len > 1,
+            };
+            tab_bufs[n] = bi;
+            n += 1;
         }
-        if (strip_top + context_row < height) {
-            try drawEditorContext(self, a, win, strip_top + context_row, strip_col, strip_w, cursor_line, status_col);
-        }
-        // Scratch maps reused by every pane; the spec array is frame-arena
-        // storage (the vaxis cells reference the printed labels until render).
-        const tab_specs = try a.alloc(tabstrip.Spec, self.buffers.items.len);
-        const tab_bufs = try a.alloc(usize, self.buffers.items.len);
-        if (self.windows.items.len <= 1) {
-            var n: usize = 0;
-            for (self.buffers.items, 0..) |*buf, bi| {
-                const name = bufferTabName(self, buf);
-                tab_specs[n] = .{
-                    .name_cells = @intCast(autil.cellWidth(win, name)),
-                    .dirty = buf.dirty,
-                    .active = bi == self.current,
-                    .closeable = self.buffers.items.len > 1,
-                };
-                tab_bufs[n] = bi;
-                n += 1;
-            }
-            const p = tabstrip.plan(tab_specs[0..n], strip_w);
-            try self.drawBufferTabPlan(a, win, strip_top, strip_col, p, tab_bufs[0..n]);
-        } else if (self.layoutWindows(a, content_top, content_rows, strip_col, strip_w)) |tab_layout| {
-            // Each buffer's tab appears EXACTLY ONCE, owned by the pane that
-            // displays it (the focused pane wins when several panes show the
-            // same buffer); a buffer hidden from every pane keeps its tab in
-            // the pane that last showed it. Panes whose column spans overlap
-            // (horizontal splits) draw on separate label rows; within a row,
-            // tabs stream left to right and each pane's active tab is kept
-            // fully visible by tabstrip.plan.
-            const leaves = tab_layout.leaves;
-            const pane_layer = a.alloc(u32, leaves.len) catch return;
-            var order: std.ArrayList(usize) = .empty;
-            for (0..leaves.len) |i| order.append(a, i) catch return;
-            std.mem.sort(usize, order.items, TabSort{ .leaves = leaves }, TabSort.lt);
-            var layer_end: std.ArrayList(u32) = .empty;
-            var layers: u32 = 0;
-            for (order.items) |oi| {
-                const lr = leaves[oi];
-                var lli: usize = 0;
-                while (lli < layers and layer_end.items[lli] > lr.col) lli += 1;
-                if (lli == layers) {
-                    layer_end.append(a, lr.col + lr.width) catch return;
-                    layers += 1;
-                } else {
-                    layer_end.items[lli] = lr.col + lr.width;
-                }
-                pane_layer[oi] = @intCast(lli);
-            }
-            const draw_layers = @min(layers, label_rows);
-            var lli: u32 = 0;
-            while (lli < draw_layers) : (lli += 1) {
-                fillStripRow(win, strip_top + lli, strip_col, strip_w, strip_bg);
-                // right edge of the layer's widest span: tabs clip here
-                var right: u32 = 0;
-                for (order.items) |oi| {
-                    if (pane_layer[oi] == lli) right = @max(right, leaves[oi].col + leaves[oi].width);
-                }
-                var pos: u32 = 0;
-                for (order.items) |oi| {
-                    if (pane_layer[oi] != lli) continue;
-                    const lr = leaves[oi];
-                    // start at the pane's own column, or right after the
-                    // previous pane's tabs when they overflow this span
-                    pos = @max(pos, lr.col);
-                    const own = self.windows.items[lr.win].buf;
-                    var n: usize = 0;
-                    var tab_i: usize = 0;
-                    while (tab_i < self.buffers.items.len) : (tab_i += 1) {
-                        // owner: the pane showing the buffer (the focused
-                        // pane wins when several panes show it); a hidden
-                        // buffer keeps the pane that last showed it
-                        var owner: usize = self.buffers.items[tab_i].last_win;
-                        if (owner >= self.windows.items.len) owner = self.windows.items.len - 1;
-                        for (self.windows.items, 0..) |w, wi| {
-                            if (w.buf == tab_i) {
-                                owner = wi;
-                                break;
-                            }
-                        }
-                        if (self.windows.items[self.current_win].buf == tab_i) owner = self.current_win;
-                        if (owner != lr.win) continue;
-                        const buf = &self.buffers.items[tab_i];
-                        const name = bufferTabName(self, buf);
-                        tab_specs[n] = .{
-                            .name_cells = @intCast(autil.cellWidth(win, name)),
-                            .dirty = buf.dirty,
-                            .active = tab_i == own,
-                            .closeable = self.buffers.items.len > 1,
-                        };
-                        tab_bufs[n] = tab_i;
-                        n += 1;
-                    }
-                    const avail = right -| pos;
-                    const p = tabstrip.plan(tab_specs[0..n], avail);
-                    try self.drawBufferTabPlan(a, win, strip_top + lli, pos, p, tab_bufs[0..n]);
-                    pos += p.used;
-                }
-            }
-        } else |_| {}
+        // The first filename shares the source's left text spine. On tiny
+        // panes readability takes priority over the decorative alignment.
+        const text_col = self.gutterWidthFor(self.buffers.items[own].pt.lineCountUpperBound(), lr.width);
+        const inset = text_col -| (tabstrip.pad_left + tabstrip.icon_cells + tabstrip.gap_cells);
+        const p = tabstrip.plan(tab_specs[0..n], lr.width -| inset);
+        try self.drawBufferTabPlan(a, win, label_row, lr.col + inset, lr.win, p, tab_bufs[0..n]);
     }
 
     // dashboard (no file open): snacks.nvim style — a big ASCII logo, a
     // subtitle, a centered key menu, then the recent-files list (j/k/Enter).
     if (self.isDashboard()) {
         const t = self.theme;
-        const faint: vaxis.Style = .{ .fg = .{ .rgb = t.fg_faint } };
-        const logo_style: vaxis.Style = .{ .fg = .{ .rgb = t.accent }, .bold = true };
-        const key_style: vaxis.Style = .{ .fg = .{ .rgb = t.accent }, .bold = true };
-        const label_style: vaxis.Style = .{ .fg = .{ .rgb = t.fg } };
-        // content area between the sidebar/rail and the frame
+        // Segment styles replace the cell's style; a default background
+        // would punch transparent holes through the themed base fill.
+        const faint: vaxis.Style = .{ .fg = .{ .rgb = t.fg_faint }, .bg = .{ .rgb = t.bg } };
+        const logo_style: vaxis.Style = .{ .fg = .{ .rgb = t.accent }, .bg = .{ .rgb = t.bg }, .bold = true };
+        const key_style: vaxis.Style = .{ .fg = .{ .rgb = t.accent }, .bg = .{ .rgb = t.bg }, .bold = true };
+        const label_style: vaxis.Style = .{ .fg = .{ .rgb = t.fg }, .bg = .{ .rgb = t.bg } };
+        // content area between the sidebar and the right edge
         const area_col: u32 = self.contentCol();
         const area_w: u32 = self.editorAreaWidth();
         // horizontal centering helper: the column that centers a `width`-cell
@@ -3642,7 +3454,7 @@ pub fn render(self: *App) !void {
             "╚██████╔╝███████╗",
             " ╚═════╝ ╚══════╝",
         };
-        var row: u32 = self.contentTop(a) + 1;
+        var row: u32 = self.editorContentTop(a) + 1;
         for (logo) |line| {
             const lw: u32 = @intCast(line.len);
             const seg = [_]vaxis.Segment{.{ .text = line, .style = logo_style }};
@@ -3703,8 +3515,8 @@ pub fn render(self: *App) !void {
         while (ri < recents_n) : (ri += 1) {
             const fname = self.recent_files.items[ri];
             const sel = (ri == self.recent_sel);
-            const bg: vaxis.Color = if (sel) .{ .rgb = t.bg_sel } else .default;
-            const fg: vaxis.Color = if (sel) .default else .{ .rgb = t.function };
+            const bg: vaxis.Color = .{ .rgb = if (sel) t.bg_sel else t.bg };
+            const fg: vaxis.Color = .{ .rgb = if (sel) t.fg else t.function };
             const icon = icons.forPath(fname, false);
             const segs = [_]vaxis.Segment{
                 .{ .text = if (sel) "▸ " else "  ", .style = .{ .fg = .{ .rgb = t.accent }, .bg = bg } },
@@ -3730,19 +3542,27 @@ pub fn render(self: *App) !void {
         // (rendered after that loop) would never draw over it — draw it
         // here too, or <leader>e on the dashboard shows a stale screen
         if (self.filetree_active) try renderNavigator(self, a, win, height);
-        if (term.supported) try self.drawTerm(a, win);
         // <leader>a works on the dashboard too: draw the rail last (it
         // places the cursor only when the rail/prompt owns focus; otherwise
         // the dashboard's recent-row cursor stays visible).
         if (self.ai.rail_open) try self.drawAiRail(a, win);
+        if (term.supported) try self.drawTerm(a, win);
         // M2b2 inline prompt floats above the rail; hint labels remain the
         // topmost overlay below.
         if (self.inlinePromptOpen()) try self.drawInlinePrompt(a, win);
-        // The dashboard has no status text, but keeps the same bottom band.
+        // Dashboard actions can fail (e.g. an unreadable search root).
+        // Keep their message visible without replacing the welcome screen.
         self.drawStatusChrome(win);
+        if (self.msg) |message| {
+            if (height > status_row_count) {
+                const segs = [_]vaxis.Segment{.{ .text = message, .style = chrome.bandStyle(t) }};
+                _ = win.print(&segs, .{ .row_offset = @intCast(height - 1), .wrap = .none });
+            }
+        }
         // M2.6a: labels + status indicator are the topmost layer, and must be
         // drawn after rail/filetree/dashboard before the frame is flushed.
         try self.drawHintOverlay(a, win);
+        try @import("filetree.zig").drawFiletreeCreate(self, a, win);
         hideInactiveMarkdownImages(self);
         try self.vx.render(self.tty.writer());
         return;
@@ -3750,7 +3570,7 @@ pub fn render(self: *App) !void {
 
     // split windows: every leaf gets a rectangle and renders its buffer;
     // the focused window carries syntax highlighting and the selection
-    const layout = try self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth());
+    const layout = try self.layoutWindows(a, content_top, content_rows, self.contentCol(), self.editorAreaWidth());
     const leaves = layout.leaves;
     var cur_rect: LeafRect = .{ .win = self.current_win, .row = 0, .col = 0, .height = 0, .width = 0 };
     for (leaves) |lr| {
@@ -3764,8 +3584,15 @@ pub fn render(self: *App) !void {
         self.addMousePaneTarget(lr.win, lr.row, lr.col, lr.height, lr.width);
         try self.renderWindowLines(a, lr, false);
     }
+    var cell_rect = cur_rect;
+    cell_rect.height = if (self.cell_edit != null) table_cell_ui.panelHeight(cur_rect.height) else 0;
+    cur_rect.height -= cell_rect.height;
+    cell_rect.row += cur_rect.height;
+    // Cursor/overlays use the same focused-pane gutter as source and mouse.
+    const gutter = self.gutterWidthFor(self.cur().pt.lineCountUpperBound(), cur_rect.width);
     self.addMousePaneTarget(cur_rect.win, cur_rect.row, cur_rect.col, cur_rect.height, cur_rect.width);
     try self.renderWindowLines(a, cur_rect, true);
+    if (cur_rect.width > 0 and cur_rect.height > 0) self.cur().line_index_frame_seen = true;
     hideInactiveMarkdownImages(self);
 
     // window separators (vim statusline semantics): one "─" row per
@@ -3778,12 +3605,12 @@ pub fn render(self: *App) !void {
     for (layout.seps) |sep| {
         // A separator click is an explicit v1 no-op (no resize); its
         // 1-cell-thick rect wins over the adjacent pane by area.
-        self.addMouseSeparatorTarget(sep.row, sep.col, sep.len, sep.horizontal);
         const sep_style: vaxis.Style = .{
             .fg = .{ .rgb = if (sep.active) self.theme.win_sep_active else self.theme.win_sep },
             .bg = .{ .rgb = self.theme.bg },
         };
         if (sep.horizontal) {
+            self.addMouseSeparatorTarget(sep.row, sep.col, sep.len, true);
             var xs: u32 = 0;
             while (xs < sep.len) : (xs += 1) {
                 win.writeCell(@intCast(sep.col + xs), @intCast(sep.row), .{
@@ -3792,26 +3619,31 @@ pub fn render(self: *App) !void {
                 });
             }
         } else {
+            var segment_start: ?u32 = null;
             var ys: u32 = 0;
             while (ys < sep.len) : (ys += 1) {
+                const source_cell = blk: {
+                    for (leaves) |leaf| {
+                        if (leaf.width == 1 and leaf.col == sep.col and sep.row + ys >= leaf.row and sep.row + ys < leaf.row + leaf.height) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (source_cell) {
+                    if (segment_start) |start| self.addMouseSeparatorTarget(sep.row + start, sep.col, ys - start, false);
+                    segment_start = null;
+                    continue;
+                }
+                if (segment_start == null) segment_start = ys;
                 win.writeCell(@intCast(sep.col), @intCast(sep.row + ys), .{
                     .char = .{ .grapheme = "│", .width = 1 },
                     .style = sep_style,
                 });
             }
+            if (segment_start) |start| self.addMouseSeparatorTarget(sep.row + start, sep.col, sep.len - start, false);
         }
     }
 
-    // Issue #10 demo: one outer frame around the buffer strip + every editor
-    // pane. Drawn before the navigator/terminal/rail/picker overlays so a
-    // floating surface (compact nav peek, drawer, completion/hover, terminal)
-    // covers it instead of being enclosed by it.
     self.drawEditorFocusFrame(win);
-
-    // file tree sidebar (nvim neo-tree style: the panel shares the
-    // EDITOR background — Normal bg, not a float — so sidebar and text
-    // area read as one surface; only the fg_faint border separates them)
-    if (self.filetree_active) try renderNavigator(self, a, win, height);
 
     // multi-cursor word highlights (overlay)
     if (self.mc_active) {
@@ -3861,14 +3693,109 @@ pub fn render(self: *App) !void {
         }
     }
 
-    // embedded terminal overlay: drawn after the panes so it covers
-    // them; the modal overlays below float above it
-    if (term.supported) try self.drawTerm(a, win);
+    // Current-line virtual text is part of the editor surface. Paint it
+    // before terminal frames/content and other overlays, including when
+    // asynchronous blame finishes while a terminal is already visible.
+    const diagnostic_owns_line = try @import("diagnostics.zig").draw(self, a, win, cur_rect, .inline_text);
 
-    // Agent Rail / drawer (M2a): drawn after the editor panes and terminal
-    // so it covers exactly its reserved cells. Pickers/hovers below are
+    // Current-line blame ghost (<leader>tb, nvim gitsigns style): the
+    // blame of the CURSOR line renders as dim end-of-line virtual
+    // text — "<author>, HH:MM - <summary>" — 1s after the cursor
+    // settles (CursorHold), hidden again while it moves. Mirrors the
+    // nvim config: current_line_blame virt_text at eol, formatter
+    // '<author>, <author_time:%R> - <summary>'.
+    {
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
+        if (self.curCursor().* != self.blame_last_cursor) {
+            self.blame_last_cursor = self.curCursor().*;
+            self.blame_move_ms = now_ms;
+        }
+        if (!diagnostic_owns_line and self.blame_active and self.state.mode == .normal and
+            self.git_blame != null and now_ms - self.blame_move_ms >= blame_hold_ms)
+        {
+            const fbuf = self.cur();
+            const blame_line = fbuf.pt.lineOf(self.curCursor().*);
+            if (self.git_blame_path) |bp| {
+                if (fbuf.path == null or !std.mem.eql(u8, bp, fbuf.path.?)) {
+                    // cached blame is for another file — no ghost
+                } else if (self.git_blame.?.at(blame_line)) |e| {
+                    // The label is rebuilt only when the blame LINE or the
+                    // blame DATA changed (the entry pointer identifies both:
+                    // entries live in git_blame's own array, replaced on
+                    // refresh) — the ghost repaints every idle frame.
+                    var label: []const u8 = undefined;
+                    if (self.blame_ghost_label) |*g| {
+                        if (g.line == blame_line and g.entry == e) {
+                            label = g.label;
+                        } else {
+                            self.alloc.free(g.label);
+                            self.blame_ghost_label = null;
+                        }
+                    }
+                    if (self.blame_ghost_label == null) {
+                        var hm_buf: [5]u8 = undefined;
+                        const hm = formatHm(&hm_buf, e.author_time);
+                        const lbl = try std.fmt.allocPrint(self.alloc, " {s}, {s} - {s}", .{ e.author, hm, e.summary });
+                        self.blame_ghost_label = .{ .line = blame_line, .entry = e, .label = lbl };
+                        label = lbl;
+                    }
+                    const line_end = fbuf.pt.lineStart(blame_line) + fbuf.pt.lineLen(blame_line);
+                    // the ghost follows the line END — on a soft-wrapped
+                    // line that's the last chunk's row, not the first
+                    const b_sp = self.focusedScreenPos(win, cur_rect, blame_line, line_end);
+                    var start_col = cur_rect.col + gutter + b_sp.col;
+                    // a closed fold's " … N lines" marker also renders after
+                    // the text — shift the ghost past it
+                    if (foldAt(fbuf, blame_line)) |f| {
+                        const marker = try std.fmt.allocPrint(a, " … {d} lines", .{f.hiddenCount()});
+                        start_col += self.textWidth(win, marker);
+                    }
+                    // the ghost must stay inside THIS pane: win.width is
+                    // the whole screen, and a split's neighbor owns the
+                    // columns past the pane's right edge. With the Agent
+                    // Rail open (docked OR drawer) the ghost is also clipped
+                    // one cell before the rail border, so a long blame never
+                    // touches/enters the agent column and a one-cell gap
+                    // keeps the rail's left rule readable.
+                    const pane_end = cur_rect.col + cur_rect.width;
+                    var ghost_end = pane_end;
+                    if (self.ai.rail_open) {
+                        const lay = self.aiLayout();
+                        const rail_limit = lay.rail_col -| lay.rail_gutter;
+                        if (rail_limit < ghost_end) ghost_end = rail_limit;
+                    }
+                    if (b_sp.row < cur_rect.height and start_col < ghost_end) {
+                        const fit = autil.cellFitPrefix(win, label, ghost_end - start_col);
+                        if (fit.cells > 0) {
+                            const seg = [_]vaxis.Segment{.{
+                                .text = fit.slice,
+                                .style = .{
+                                    .fg = .{ .rgb = theme.blameFg(self.theme) },
+                                    .bg = .{ .rgb = self.theme.bg_curline },
+                                },
+                            }};
+                            _ = win.print(&seg, .{
+                                .row_offset = @intCast(cur_rect.row + b_sp.row),
+                                .col_offset = @intCast(start_col),
+                                .wrap = .none,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The compact Files peek covers editor cells, including inline
+    // diagnostics, blame text and motion labels painted above.
+    if (self.filetree_active) try renderNavigator(self, a, win, height);
+
+    // Pane surfaces first; the terminal then covers their shared rectangle.
+    // Global modal overlays below retain their matching input priority.
+    // Agent Rail / drawer (M2a): above editor panes, below terminal content. Pickers/hovers below are
     // genuine modal overlays and may draw above it.
     if (self.ai.rail_open) try self.drawAiRail(a, win);
+    if (term.supported) try self.drawTerm(a, win);
 
     // Inline edit prompt (M2b2): a compact centered float above the rail and
     // editor, below the hint overlay. It owns a beam cursor while open.
@@ -3883,7 +3810,7 @@ pub fn render(self: *App) !void {
         // fixed-size panel never collapses to a sliver while the query
         // has no hits yet
         var list_rows = @min(@as(usize, 10), total);
-        if (self.picker_mode == .grep) list_rows = @max(list_rows, 1);
+        if (self.picker_mode == .grep or self.picker_from_home) list_rows = @max(list_rows, 1);
         // vim-style scroll window: the selection moves freely inside the
         // window; the window scrolls only when the selection crosses an
         // edge (persisted in picker_top so it doesn't jump around).
@@ -3900,7 +3827,7 @@ pub fn render(self: *App) !void {
         var max_w: usize = 0;
         if (self.picker_mode != .grep) {
             var mk: usize = 0;
-            while (mk < list_rows) : (mk += 1) {
+            while (mk < list_rows and top + mk < total) : (mk += 1) {
                 const ri = top + mk;
                 const label: []const u8 = if (self.picker_mode == .grep) blk: {
                     const r = self.grep_results.items[ri];
@@ -3933,6 +3860,7 @@ pub fn render(self: *App) !void {
             max_w = @min(max_w, 60);
         }
         var inner_w: u32 = @intCast(@max(max_w, 12));
+        if (self.picker_from_home) inner_w = @max(inner_w, 26);
         // Keymap descriptions are long; a slightly wider card gives the
         // reference room to breathe instead of reading as a cramped list.
         if (self.picker_mode == .keymaps) inner_w = @max(inner_w, 48);
@@ -3948,7 +3876,7 @@ pub fn render(self: *App) !void {
             // never spans the whole terminal (telescope/snacks feel)
             box_w = @min(inner_w + 2, win.width * 3 / 5);
         }
-        inner_w = box_w - 2;
+        inner_w = box_w -| 2;
         const title = switch (self.picker_mode) {
             .grep => " Grep ",
             .buffers => " Buffers ",
@@ -3956,7 +3884,12 @@ pub fn render(self: *App) !void {
             .keymaps => " Keymaps ",
             .themes => " Themes ",
             .workspaces => " Workspaces ",
-            else => " Files ",
+            .files => if (!self.picker_from_home or self.home_search_fallback)
+                " Files "
+            else if (self.home_search_limited)
+                " Files · Home (partial) "
+            else
+                " Files · Home ",
         };
         // centered floating window: title + input row + list + bottom
         // border; start_row biased slightly upward (1/3 down the screen)
@@ -3982,9 +3915,9 @@ pub fn render(self: *App) !void {
         {
             var segs = std.ArrayList(vaxis.Segment).empty;
             try segs.append(a, .{ .text = "╭", .style = border_style });
-            try segs.append(a, .{ .text = title, .style = .{ .fg = .{ .rgb = self.theme.accent }, .bg = .{ .rgb = self.theme.bg_float } } });
-            var cx: u32 = 1 + @as(u32, @intCast(title.len));
-            while (cx < inner_w + 1) : (cx += 1) {
+            const fit = autil.cellFitPrefix(win, title, inner_w);
+            try segs.append(a, .{ .text = fit.slice, .style = .{ .fg = .{ .rgb = self.theme.accent }, .bg = .{ .rgb = self.theme.bg_float } } });
+            for (fit.cells..inner_w) |_| {
                 try segs.append(a, .{ .text = "─", .style = border_style });
             }
             try segs.append(a, .{ .text = "╮", .style = border_style });
@@ -4021,7 +3954,19 @@ pub fn render(self: *App) !void {
             const rs: vaxis.Style = if (selected) sel_style else row_style;
             var segs = std.ArrayList(vaxis.Segment).empty;
             try segs.append(a, .{ .text = "│", .style = border_style });
-            if (self.picker_mode == .keymaps) {
+            if (self.picker_from_home and total == 0) {
+                const text = self.msg orelse if (self.home_search != null)
+                    "Searching files…"
+                else if (self.picker_input.items.len == 0)
+                    "Type to search files"
+                else
+                    "No matching files";
+                const fit = autil.cellFitPrefix(win, text, inner_w);
+                const row = try a.alloc(u8, fit.slice.len + inner_w - fit.cells);
+                @memset(row, ' ');
+                @memcpy(row[0..fit.slice.len], fit.slice);
+                try segs.append(a, .{ .text = row, .style = row_style });
+            } else if (self.picker_mode == .keymaps) {
                 // segmented keymap row: keys tokens split on spaces —
                 // "space" / "ctrl-*" / "alt-*" / ":*" prefixes render
                 // accent, the rest keyword; then "  " + desc in fg. The
@@ -4259,20 +4204,37 @@ pub fn render(self: *App) !void {
     // status bar (or command line in command mode)
     if (self.state.mode == .command) {
         self.drawStatusChrome(win);
+        if (self.pending_filetree_create != null) {
+            try @import("filetree.zig").drawFiletreeCreate(self, a, win);
+            try self.vx.render(self.tty.writer());
+            return;
+        }
         const prompt_char: []const u8 = switch (self.cmdline_kind) {
             .ex => ":",
             .search_fwd => "/",
             .search_bwd => "?",
         };
-        const prompt = try std.fmt.allocPrint(a, "{s}{s}", .{ prompt_char, self.cmdline.items });
+        const count = if (self.cmdline_kind != .ex) try self.searchCountText(a) else null;
+        const count_w: u32 = if (count) |txt| @intCast(txt.len + 1) else 0;
+        const show_count = count != null and win.width >= count_w + 3;
+        const input_w = win.width -| (if (show_count) count_w else 0);
+        const fit = autil.cellFitSuffix(win, self.cmdline.items, input_w -| 2);
+        const prompt = try std.fmt.allocPrint(a, "{s}{s}", .{ prompt_char, fit.slice });
         const cmd_seg = [_]vaxis.Segment{.{
             .text = prompt,
             .style = .{ .fg = .{ .rgb = self.theme.fg }, .bg = .{ .rgb = self.theme.bg_status } },
         }};
         _ = win.print(&cmd_seg, .{ .row_offset = @intCast(height - 1), .wrap = .none });
+        if (show_count) {
+            _ = win.print(&.{.{ .text = count.?, .style = .{ .fg = .{ .rgb = self.theme.accent }, .bg = .{ .rgb = self.theme.bg_status } } }}, .{
+                .row_offset = @intCast(height - 1),
+                .col_offset = @intCast(win.width - count_w + 1),
+                .wrap = .none,
+            });
+        }
         self.vx.screen.cursor = .{
             .row = @intCast(height - 1),
-            .col = @intCast(1 + self.cmdline.items.len),
+            .col = @intCast(@min(1 + fit.cells, win.width -| 1)),
         };
         self.vx.screen.cursor_vis = true;
         self.vx.screen.cursor_shape = .block;
@@ -4410,7 +4372,7 @@ pub fn render(self: *App) !void {
         }
     }
 
-    // Hunk preview float (<leader>hp): the hunk's raw patch in a
+    // Hunk preview float (<leader>gp): the hunk's raw patch in a
     // floating window — same visual language as the pickers. '+' lines
     // green, '-' lines red, hunk headers accent, context dim.
     if (self.git_preview) |*pv| {
@@ -4512,25 +4474,26 @@ pub fn render(self: *App) !void {
                 const icon = if (item.kind != 0) kindGlyph(item.kind) else " ";
                 max_icon = @max(max_icon, @as(u32, @intCast(autil.cellWidth(win, icon))));
             }
-            const budget: u32 = pane_width -| 4;
+            var doc_rows_list = try buildCompletionDocRows(self, a, win, &self.completion_words.items[self.completion_sel], @min(@as(u32, 64), pane_width -| 4));
+            const menu_budget = completion_layout.menuWidthBudget(pane_width, doc_rows_list.len > 0, 24);
+            const budget: u32 = menu_budget -| 4;
             // Keep the label identifiable before spending cells on detail
             // and description. The cap is a cell budget, not a byte count.
             var label_w = @min(max_label, @min(@as(u32, 46), budget -| 4));
             var detail_w = @min(max_detail, @min(@as(u32, 34), budget -| (max_icon + 1 + label_w + 2)));
             var desc_w = @min(max_desc, @min(@as(u32, 20), budget -| (max_icon + 1 + label_w + detail_w + 2)));
             while (max_icon + 1 + label_w + (if (detail_w > 0) 1 + detail_w else 0) +
-                (if (desc_w > 0) 1 + desc_w else 0) + 2 > pane_width and label_w > 8)
+                (if (desc_w > 0) 1 + desc_w else 0) + 2 > menu_budget and label_w > 8)
             {
                 if (detail_w > 0) detail_w -= 1 else if (desc_w > 0) desc_w -= 1 else label_w -= 1;
             }
             const inner_cells: u32 = max_icon + 1 + label_w +
                 (if (detail_w > 0) 1 + detail_w else 0) +
                 (if (desc_w > 0) 1 + desc_w else 0);
-            const box_w = @min(inner_cells + 2, pane_width);
+            const box_w = @min(inner_cells + 2, menu_budget);
             // Joint menu/docs placement inside the focused pane. Doc rows
             // are wrapped at a provisional width, then rebuilt at the width
             // the planner actually granted (narrow pane/split/Agent rail).
-            var doc_rows_list = try buildCompletionDocRows(self, a, win, &self.completion_words.items[self.completion_sel], @min(@as(u32, 64), pane_width -| 4));
             var lp = completion_layout.plan(.{
                 .pane = .{ .row = cur_rect.row, .col = cur_rect.col, .width = cur_rect.width, .height = cur_rect.height },
                 .cursor_row = cur_rect.row + c_sp.row,
@@ -4742,114 +4705,21 @@ pub fn render(self: *App) !void {
         }
     }
 
-    const diagnostic_owns_line = try @import("diagnostics.zig").draw(self, a, win, cur_rect);
+    // Explicit diagnostic floats are modal and stay above terminal surfaces.
+    _ = try @import("diagnostics.zig").draw(self, a, win, cur_rect, .floating);
 
-    // Current-line blame ghost (<leader>tb, nvim gitsigns style): the
-    // blame of the CURSOR line renders as dim end-of-line virtual
-    // text — "<author>, HH:MM - <summary>" — 1s after the cursor
-    // settles (CursorHold), hidden again while it moves. Mirrors the
-    // nvim config: current_line_blame virt_text at eol, formatter
-    // '<author>, <author_time:%R> - <summary>'.
-    {
-        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
-        if (self.curCursor().* != self.blame_last_cursor) {
-            self.blame_last_cursor = self.curCursor().*;
-            self.blame_move_ms = now_ms;
-        }
-        if (!diagnostic_owns_line and self.blame_active and self.state.mode == .normal and
-            self.git_blame != null and now_ms - self.blame_move_ms >= blame_hold_ms)
-        {
-            const fbuf = self.cur();
-            const blame_line = fbuf.pt.lineOf(self.curCursor().*);
-            if (self.git_blame_path) |bp| {
-                if (fbuf.path == null or !std.mem.eql(u8, bp, fbuf.path.?)) {
-                    // cached blame is for another file — no ghost
-                } else if (self.git_blame.?.at(blame_line)) |e| {
-                    // The label is rebuilt only when the blame LINE or the
-                    // blame DATA changed (the entry pointer identifies both:
-                    // entries live in git_blame's own array, replaced on
-                    // refresh) — the ghost repaints every idle frame.
-                    var label: []const u8 = undefined;
-                    if (self.blame_ghost_label) |*g| {
-                        if (g.line == blame_line and g.entry == e) {
-                            label = g.label;
-                        } else {
-                            self.alloc.free(g.label);
-                            self.blame_ghost_label = null;
-                        }
-                    }
-                    if (self.blame_ghost_label == null) {
-                        var hm_buf: [5]u8 = undefined;
-                        const hm = formatHm(&hm_buf, e.author_time);
-                        const lbl = try std.fmt.allocPrint(self.alloc, " {s}, {s} - {s}", .{ e.author, hm, e.summary });
-                        self.blame_ghost_label = .{ .line = blame_line, .entry = e, .label = lbl };
-                        label = lbl;
-                    }
-                    const line_end = fbuf.pt.lineStart(blame_line) + fbuf.pt.lineLen(blame_line);
-                    // the ghost follows the line END — on a soft-wrapped
-                    // line that's the last chunk's row, not the first
-                    const b_sp = self.focusedScreenPos(win, cur_rect, blame_line, line_end);
-                    var start_col = cur_rect.col + gutter + b_sp.col;
-                    // a closed fold's " … N lines" marker also renders after
-                    // the text — shift the ghost past it
-                    if (foldAt(fbuf, blame_line)) |f| {
-                        const marker = try std.fmt.allocPrint(a, " … {d} lines", .{f.hiddenCount()});
-                        start_col += self.textWidth(win, marker);
-                    }
-                    // the ghost must stay inside THIS pane: win.width is
-                    // the whole screen, and a split's neighbor owns the
-                    // columns past the pane's right edge. With the Agent
-                    // Rail open (docked OR drawer) the ghost is also clipped
-                    // one cell before the rail border, so a long blame never
-                    // touches/enters the agent column and a one-cell gap
-                    // keeps the rail's left rule readable.
-                    const pane_end = cur_rect.col + cur_rect.width;
-                    var ghost_end = pane_end;
-                    if (self.ai.rail_open) {
-                        const lay = self.aiLayout();
-                        const rail_limit = lay.rail_col -| lay.rail_gutter;
-                        if (rail_limit < ghost_end) ghost_end = rail_limit;
-                    }
-                    if (b_sp.row < cur_rect.height and start_col < ghost_end) {
-                        const fit = autil.cellFitPrefix(win, label, ghost_end - start_col);
-                        if (fit.cells > 0) {
-                            const seg = [_]vaxis.Segment{.{
-                                .text = fit.slice,
-                                .style = .{
-                                    .fg = .{ .rgb = theme.blameFg(self.theme) },
-                                    .bg = .{ .rgb = self.theme.bg_curline },
-                                },
-                            }};
-                            _ = win.print(&seg, .{
-                                .row_offset = @intCast(cur_rect.row + b_sp.row),
-                                .col_offset = @intCast(start_col),
-                                .wrap = .none,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // LSP hover / signature floating window: a small box below the
-    // cursor line (≤6 rows, ≤60 cols) showing nav_hover_text. Markdown
-    // fences and inline tokens are rendered by drawRichPopup.
+    // Explicit K documentation owns a pane-bounded, scrollable rich-text
+    // viewport. Automatic signatures retain their short passive window.
     if (self.nav_hover_text) |htext| {
         if (htext.len > 0 and self.navHoverAlive()) {
-            const h_line = self.cur().pt.lineOf(self.curCursor().*);
-            var hrows: u32 = 1;
-            for (htext) |c| {
-                if (c == '\n') hrows += 1;
+            const line = self.cur().pt.lineOf(self.curCursor().*);
+            const pos = self.focusedScreenPos(win, cur_rect, line, self.curCursor().*);
+            const pane = completion_layout.Rect{ .row = cur_rect.row, .col = cur_rect.col, .width = cur_rect.width, .height = cur_rect.height };
+            if (self.nav_hover_action == .hover) {
+                try drawHoverDocument(self, a, win, htext, pane, pane.row + pos.row, pane.col + gutter + pos.col);
+            } else {
+                drawSignature(self, win, htext, pane, pane.row + pos.row, pane.col + gutter + 1);
             }
-            hrows = @min(hrows, 6);
-            const h_sp = self.focusedScreenPos(win, cur_rect, h_line, self.curCursor().*);
-            var start_row = cur_rect.row + h_sp.row + 1;
-            if (start_row + hrows >= height) {
-                start_row = (cur_rect.row + h_sp.row) -| hrows;
-            }
-            const col0 = cur_rect.col + gutter + 1;
-            try self.drawRichPopup(a, win, htext, start_row, col0, 6, 60, self.nav_hover_markdown);
         }
     }
 
@@ -4862,7 +4732,7 @@ pub fn render(self: *App) !void {
     const status_row: u32 = height - 1;
     const doc_col = self.lineCellCol(win, cursor_line, self.curCursor().*);
 
-    const mode_text: []const u8 = switch (self.state.mode) {
+    const mode_text: []const u8 = if (self.pending_window) "Ctrl-w … " else switch (self.state.mode) {
         .normal => "[NORMAL] ",
         .insert => "[INSERT] ",
         .visual_char, .visual_line, .visual_block => "[VISUAL] ",
@@ -4878,7 +4748,11 @@ pub fn render(self: *App) !void {
     var pos_buf: [64]u8 = undefined;
     // Keep the established, testable wording while sourcing the column from
     // document cells (not `screenCellCol`, which includes inlay hints).
-    const pos_text = std.fmt.bufPrint(&pos_buf, "line {d}/{d} col {d}", .{ cursor_line + 1, line_count, doc_col }) catch "?";
+    const known_total = self.cur().pt.knownLineCount();
+    const pos_text = if (known_total) |n|
+        std.fmt.bufPrint(&pos_buf, "line {d}/{d} col {d}", .{ cursor_line + 1, n, doc_col }) catch "?"
+    else
+        std.fmt.bufPrint(&pos_buf, "line {d}/… col {d}", .{ cursor_line + 1, doc_col }) catch "?";
 
     var lsp_buf: [64]u8 = undefined;
     var lsp_text: ?[]const u8 = null;
@@ -4942,18 +4816,18 @@ pub fn render(self: *App) !void {
     var progress_buf: [32]u8 = undefined;
     const progress_text: ?[]const u8 = blk: {
         if (win.width < 88) break :blk null;
-        if (line_count == 0) break :blk null;
-        if (cursor_line == 0) break :blk std.fmt.bufPrint(&progress_buf, "Top/{d}", .{line_count}) catch null;
-        if (cursor_line + 1 >= line_count) break :blk std.fmt.bufPrint(&progress_buf, "Bot/{d}", .{line_count}) catch null;
+        if (cursor_line == 0) break :blk "Top";
+        const line_count = known_total orelse break :blk null;
+        if (cursor_line + 1 >= line_count) break :blk "Bot";
         const pct = (@as(u64, cursor_line + 1) * 100) / @as(u64, line_count);
-        break :blk std.fmt.bufPrint(&progress_buf, "{d}%/{d}", .{ pct, line_count }) catch null;
+        break :blk std.fmt.bufPrint(&progress_buf, "{d}%", .{pct}) catch null;
     };
 
     // Agent text keeps its existing responsive ladder; the planner reserves
     // the resulting cells on the right before placing services/position.
     var ai_text: ?[]const u8 = null;
     var ai_cells: u32 = 0;
-    if (!self.hints.active and self.msg == null) {
+    if (!self.hints.active and (self.msg == null or self.aiApprovalAttention())) {
         const ai_budget = @min(win.width / 3, 48);
         if (ai_budget > 0) {
             if (try self.aiStatusText(a)) |full| {
@@ -4993,7 +4867,9 @@ pub fn render(self: *App) !void {
         break :blk std.fmt.bufPrint(&branch_buf, "⎇ {s}", .{trimmed}) catch null;
     } else null;
 
+    const search_count = try self.searchCountText(a);
     const model = statusline.Model{
+        .search = if (search_count) |txt| .{ .text = txt, .cells = @intCast(txt.len), .role = .search } else null,
         .mode = .{ .text = mode_text, .cells = @intCast(autil.cellWidth(win, mode_text)), .role = mode_role },
         .dirty = self.cur().dirty,
         .branch = if (branch_text) |txt| .{ .text = txt, .cells = @intCast(autil.cellWidth(win, txt)), .role = .branch } else null,
@@ -5041,6 +4917,7 @@ pub fn render(self: *App) !void {
             .diag_info => style = .{ .fg = .{ .rgb = t.diag_info }, .bg = status_bg },
             .lsp => style = .{ .fg = .{ .rgb = if (lsp_connected) t.accent_alt else t.fg_faint }, .bg = status_bg },
             .position => style = .{ .fg = .{ .rgb = t.fg }, .bg = status_bg, .bold = true },
+            .search => style = .{ .fg = .{ .rgb = t.accent }, .bg = status_bg },
             .message, .primary => style = .{ .fg = .{ .rgb = t.fg }, .bg = status_bg },
             .recording => style = .{ .fg = .{ .rgb = t.diag_warn }, .bg = status_bg, .bold = true },
             .agent => {
@@ -5091,7 +4968,9 @@ pub fn render(self: *App) !void {
     // cursor position — drawAiRail already placed the prompt/thread cursor
     // when the rail or prompt owns focus; otherwise the editor cursor wins.
     var editor_cursor_hidden = false;
-    if (self.inlinePromptOpen()) {
+    if (self.cell_edit != null) {
+        editor_cursor_hidden = !try table_cell_ui.draw(self, a, win, cell_rect);
+    } else if (self.inlinePromptOpen()) {
         // cursor was placed by drawInlinePrompt
     } else if (self.ai.rail_open and self.ai.focus != .editor) {
         // rail cursor was set by drawAiRail
@@ -5112,6 +4991,7 @@ pub fn render(self: *App) !void {
             .col = @intCast(self.nav_float_col + 1),
         };
     } else {
+        editor_cursor_hidden = cur_rect.width == 0 or cur_rect.height == 0;
         // The row is recorded while painting the cursorline itself, so
         // markdown virtual rows can never make the terminal cursor and the
         // highlighted source row disagree. Columns still use byte-to-cell
@@ -5130,9 +5010,13 @@ pub fn render(self: *App) !void {
             }
         }
         self.vx.screen.cursor = .{
-            .row = @intCast(@min(cursor_row, cur_rect.row + cur_rect.height -| 1)),
-            .col = @intCast(cursor_col),
+            .row = @intCast(@min(@min(cursor_row, cur_rect.row + cur_rect.height -| 1), win.height -| 1)),
+            .col = @intCast(@min(cursor_col, win.width -| 1)),
         };
+        if (term.supported and self.term_pane != null and self.term_pane.?.visible) {
+            const cursor = self.vx.screen.cursor;
+            if (self.termRect(a).contains(cursor.col, cursor.row)) editor_cursor_hidden = true;
+        }
     }
     self.vx.screen.cursor_vis = !editor_cursor_hidden;
     self.vx.screen.cursor_shape = if (self.state.mode == .insert) .beam else .block;
@@ -5205,6 +5089,8 @@ pub fn run(self: *App) !void {
     defer self.disableMouse();
     try self.loop.start();
     defer self.loop.stop();
+    try self.tty.writer().writeAll(vaxis.ctlseqs.kitty_graphics_query);
+    try self.tty.writer().flush();
     // monotonic ms of the last frame we actually drew — poll-mode
     // iterations without events skip render() until 16ms have elapsed
     // (the animation frame cadence), so idle polling costs no renders.
@@ -5237,7 +5123,10 @@ pub fn run(self: *App) !void {
         // Consume a completed git job (status refresh / blame / hunk
         // apply): gutter marks, branch and floats update without a
         // keypress, same as the LSP slots.
-        var git_ready = false;
+        var git_ready = self.navigator_git.tick(self);
+        const home_ready = try @import("picker.zig").pollHomeSearch(self);
+        const mermaid_ready = @import("mermaid.zig").State.poll(self);
+        if (@import("git_review.zig").poll(self)) git_ready = true;
         if (self.git_job) |job| {
             if (job.done.load(.acquire)) {
                 self.consumeGitJob(job);
@@ -5297,7 +5186,7 @@ pub fn run(self: *App) !void {
                 }
             }
         }
-        if (nav_ready or passive_ready or comp_ready or comp_resolved or fmt_ready or inlay_ready or outline_ready or diag_changed or git_ready or lsp_ready or term_ready or ai_ready or ai_tools_ready or ai_terminal_ready or inline_ready) {
+        if (nav_ready or passive_ready or comp_ready or comp_resolved or fmt_ready or inlay_ready or outline_ready or diag_changed or git_ready or home_ready or mermaid_ready or lsp_ready or term_ready or ai_ready or ai_tools_ready or ai_terminal_ready or inline_ready) {
             try self.render();
             last_render_ms = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
             continue;
@@ -5353,7 +5242,11 @@ pub fn run(self: *App) !void {
         // the blame ghost appearing as the 1s CursorHold expires, or the
         // animation's last spread) and the loop would block forever
         // without ever drawing it. Force that one render.
-        var poll_transition = false;
+        // Present the first frame before counting far-away lines. Drain input
+        // between slices, and paint the final exact total even when idle.
+        const indexing = self.cur().line_index_frame_seen and self.cur().pt.knownLineCount() == null;
+        if (indexing) self.cur().pt.advanceLineIndex();
+        var poll_transition = indexing and self.cur().pt.knownLineCount() != null;
         if (self.scopeAnimActive() or self.blameHoldActive() or self.gitHoldActive() or self.animationActive() or self.completionResolveWaiting() or (term.supported and self.term_pane != null)) {
             std.Io.sleep(self.io, .fromMilliseconds(1), .real) catch {};
             self.poll_mode_active = true;
@@ -5365,7 +5258,7 @@ pub fn run(self: *App) !void {
             // The next iteration blocks as usual.
             self.poll_mode_active = false;
             poll_transition = true;
-        } else {
+        } else if (!indexing) {
             try self.loop.pollEvent();
         }
         var handled = false;
@@ -5380,23 +5273,22 @@ pub fn run(self: *App) !void {
             defer self.syncPassiveFocus();
             switch (event) {
                 .mouse => |m| {
+                    if (self.review.open) continue;
                     // Left press = click, wheel = scroll. Motion/drag/
                     // release/unbound buttons return false, so moving the
                     // mouse cannot cause renders or steal terminal selection.
-                    if (try self.handleMouse(m)) handled = true;
+                    if (try self.handleMouse(m)) {
+                        self.prev_insert_key = null;
+                        handled = true;
+                    }
                 },
                 .key_press => |key| {
                     handled = true;
                     // mid-paste keystrokes are paste content, not input:
                     // buffer them (paste_end inserts the whole thing) so
                     // auto-indent/auto-pairs can't mangle pasted text
+                    if (self.pasting and self.review.open) continue;
                     if (self.pasting and !term_focused) {
-                        if (self.ai.rail_open and self.ai.focus == .prompt) {
-                            if (key.text) |text| try self.aiPaste(text);
-                            continue;
-                        } else if (self.ai.rail_open and self.ai.focus == .rail) {
-                            continue;
-                        }
                         try self.pasteAccumulate(key);
                         continue;
                     }
@@ -5404,6 +5296,7 @@ pub fn run(self: *App) !void {
                 },
                 .paste_start => {
                     handled = true;
+                    self.prev_insert_key = null;
                     self.pasting = true;
                     self.paste_buf.clearRetainingCapacity();
                 },
@@ -5411,7 +5304,18 @@ pub fn run(self: *App) !void {
                     handled = true;
                     if (!self.pasting) continue;
                     self.pasting = false;
+                    if (self.review.open) continue;
                     if (term_focused) continue; // child got the keys already
+                    if (self.cell_edit != null) {
+                        try table_cell_ui.paste(self, self.paste_buf.items);
+                        self.paste_buf.clearRetainingCapacity();
+                        continue;
+                    }
+                    if (self.pending_filetree_create != null) {
+                        try @import("filetree.zig").filetreeCreatePaste(self, self.paste_buf.items);
+                        self.paste_buf.clearRetainingCapacity();
+                        continue;
+                    }
                     if (self.inlinePromptOpen()) {
                         try self.inlinePaste(self.paste_buf.items);
                         self.paste_buf.clearRetainingCapacity();
@@ -5430,11 +5334,13 @@ pub fn run(self: *App) !void {
                         // normal mode: insert the paste at the cursor as one
                         // undo group (before, the paste was dropped here)
                         .normal => try self.pasteText(self.paste_buf.items),
-                        // command/visual: drop, as before
+                        .command => try self.pasteCommandText(self.paste_buf.items),
+                        // Visual replacement uses its own explicit operator.
                         else => {},
                     }
                 },
                 .paste => |text| {
+                    if (self.review.open) continue;
                     handled = true;
                     // OSC 52 clipboard reply — terminal focus: forward the
                     // paste to the child
@@ -5446,10 +5352,16 @@ pub fn run(self: *App) !void {
                             }
                         }
                     }
-                    if (self.inlinePromptOpen()) {
+                    if (self.cell_edit != null) {
+                        try table_cell_ui.paste(self, text);
+                    } else if (self.pending_filetree_create != null) {
+                        try @import("filetree.zig").filetreeCreatePaste(self, text);
+                    } else if (self.inlinePromptOpen()) {
                         try self.inlinePaste(text);
                     } else if (self.ai.rail_open and self.ai.focus != .editor) {
                         try self.aiPaste(text);
+                    } else if (self.state.mode == .command) {
+                        try self.pasteCommandText(text);
                     } else if (self.state.mode == .insert) {
                         if (self.mc_active) try self.mcInsertText(text) else try self.insertText(text);
                     }
@@ -5458,6 +5370,7 @@ pub fn run(self: *App) !void {
                     handled = true;
                     try self.vx.resize(self.alloc, self.tty.writer(), ws);
                 },
+                .cap_kitty_graphics => handled = true,
                 else => {},
             }
         }

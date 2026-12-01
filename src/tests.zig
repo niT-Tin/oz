@@ -17,11 +17,13 @@ pub const logging = @import("logging.zig");
 pub const key_event = @import("editor/key_event.zig");
 pub const keymaps = @import("editor/keymaps.zig");
 pub const mode = @import("editor/mode.zig");
+pub const search = @import("editor/search.zig");
 pub const motion = @import("editor/motion.zig");
 pub const edit_range = @import("editor/edit_range.zig");
 pub const line_open = @import("editor/line_open.zig");
 // language-aware Enter/paste indentation (pure; app/lsp_edit.zig + paste glue)
 pub const indent = @import("editor/indent.zig");
+pub const auto_pair = @import("editor/auto_pair.zig");
 pub const ex_command = @import("editor/ex_command.zig");
 pub const text_object = @import("editor/text_object.zig");
 pub const surround = @import("editor/surround.zig");
@@ -51,6 +53,9 @@ pub const app_chrome = @import("app/chrome.zig");
 pub const app_hints = @import("app/hints.zig");
 // feat/mouse: pure hit-testing / scroll clamp / cell→byte mapping
 pub const app_mouse = @import("app/mouse.zig");
+pub const app_split_layout = @import("app/split_layout.zig");
+pub const app_path_completion = @import("app/path_completion.zig");
+pub const app_picker_files = @import("app/picker_files.zig");
 // §18.11 buffer-strip geometry (pure; render.zig owns the drawing)
 pub const app_tabstrip = @import("app/tabstrip.zig");
 // §18.12 time-based animation primitives (pure; render.zig/ai.zig own the use)
@@ -62,8 +67,14 @@ pub const app_completion_layout = @import("app/completion_layout.zig");
 pub const app_completion_context = @import("app/completion_context.zig");
 // undo/redo inlay-anchor transforms (pure; app/highlight.zig wires them)
 pub const app_inlay_history = @import("app/inlay_history.zig");
+// per-(window, buffer) cursor/viewport save/restore + document clamping
+pub const app_view_state = @import("app/view_state.zig");
 // M2b1 navigator tabs + note store (pure; app/notes.zig is e2e-tested)
 pub const app_navigator = @import("app/navigator.zig");
+pub const app_repo_status = @import("app/repo_status.zig");
+pub const app_navigator_git = @import("app/navigator_git.zig");
+pub const app_filetree_create = @import("app/filetree_create.zig");
+pub const app_gutter = @import("app/gutter.zig");
 pub const app_note_store = @import("app/note_store.zig");
 // M2b2 inline assistant (pure request/diff/pending model; app/inline_ui.zig is e2e-tested)
 pub const app_inline = @import("app/inline.zig");
@@ -80,7 +91,9 @@ pub const ai_telemetry = @import("ai/telemetry.zig");
 pub const ai_context = @import("ai/context.zig");
 pub const ai_config = @import("ai/config.zig");
 pub const ai_client = @import("ai/client.zig");
+pub const ai_permissions = @import("ai/permissions.zig");
 pub const ai_panel = @import("ai/panel.zig");
+pub const ai_history = @import("ai/history.zig");
 pub const ai_workspace = @import("ai/workspace.zig");
 // M3 tool protocol (pure; no execution or App wiring)
 pub const ai_tools = @import("ai/tools.zig");
@@ -96,6 +109,7 @@ pub const app_tool_job = @import("app/tool_job.zig");
 // M3b3 terminal command worker (real POSIX spawn/kill; App-side)
 pub const app_terminal_job = @import("app/terminal_job.zig");
 pub const app_markdown = @import("app/markdown.zig");
+pub const app_table_cell = @import("app/table_cell.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -104,3 +118,18 @@ test {
 pub const ai_acp = @import("ai/acp.zig");
 
 pub const app_wrap = @import("app/wrap.zig");
+
+pub const editor_path_completion = @import("editor/path_completion.zig");
+
+pub const app_hover_layout = @import("app/hover_layout.zig");
+
+pub const text_object_edit = @import("editor/text_object_edit.zig");
+
+pub const replace_plan = @import("editor/replace_plan.zig");
+
+pub const git_review_render = @import("app/git_review_render.zig");
+pub const git_review_patch = @import("app/git_review_patch.zig");
+pub const git_review_data = @import("app/git_review_data.zig");
+pub const git_job = @import("app/git_job.zig");
+pub const text_snapshot = @import("buffer/text_snapshot.zig");
+pub const ai_prompt = @import("ai/prompt.zig");

@@ -24,6 +24,8 @@ const editor = @import("../editor/root.zig");
 const hints = @import("hints.zig");
 const mouse = @import("mouse.zig");
 const nav_tabs = @import("navigator.zig");
+const markdown = @import("markdown.zig");
+const render = @import("render.zig");
 
 /// Lines moved by one wheel notch over an editor pane. The renderer always
 /// keeps the cursor visible, so the viewport follows: wheel = a 3-line
@@ -123,6 +125,7 @@ pub fn addMouseScrollTarget(self: *App, row: u32, col: u32, width: u32, height: 
 /// border; ordinary motion/release never repaint or steal terminal selection.
 pub fn handleMouse(self: *App, m: vaxis.Mouse) !bool {
     if (!self.mouse.enabled) return false;
+    if (self.cell_edit != null) return false;
     const win = self.vx.window();
     if (self.ai.rail_resizing) {
         if (!self.ai.rail_open or mouseBlocked(self) or m.mods.shift or win.width == 0) {
@@ -218,11 +221,11 @@ fn railContains(self: *App, col: u32, row: u32) bool {
 fn terminalContains(self: *App, col: u32, row: u32) bool {
     if (!term.supported) return false;
     if (self.term_pane == null) return false;
+    if (!self.term_pane.?.visible) return false;
     var arena = std.heap.ArenaAllocator.init(self.alloc);
     defer arena.deinit();
     const r = self.termRect(arena.allocator());
-    if (r.w == 0 or r.h == 0) return false;
-    return col >= r.x and col < r.x + r.w and row >= r.y and row < r.y + r.h;
+    return r.contains(col, row);
 }
 
 fn handleLeftClick(self: *App, col: u32, row: u32) !bool {
@@ -236,22 +239,24 @@ fn handleLeftClick(self: *App, col: u32, row: u32) !bool {
     }
     const in_rail = railContains(self, col, row);
 
-    // Z-order: the terminal overlay is drawn above the panes/filetree but
-    // BELOW the AI rail, so a point covered by the rail belongs to the rail.
-    // Elsewhere a terminal hit focuses the child; any other click returns
-    // keyboard focus to the editor.
-    if (!in_rail and terminalContains(self, col, row)) {
+    // The terminal covers Agent as well as editor cells. Pointer ownership
+    // must follow that paint order, even over an underlying Agent button.
+    if (terminalContains(self, col, row)) {
         if (self.term_pane) |*tp| tp.focused = true;
         // A terminal click takes over the keyboard; an AI prompt must not
         // resume owning keys when the terminal loses focus later.
         self.ai.focus = .editor;
         return true;
     }
+    var blurred_terminal = false;
     if (term.supported) {
-        if (self.term_pane) |*tp| tp.focused = false;
+        if (self.term_pane) |*tp| {
+            blurred_terminal = tp.focused;
+            tp.focused = false;
+        }
     }
 
-    const hit = self.mouse.hitClick(col, row) orelse return false;
+    const hit = self.mouse.hitClick(col, row) orelse return blurred_terminal;
     // The compact navigator peek is an opaque overlay: only its own hint
     // targets (tabs, ×, rows) may receive a click. Without this guard the
     // editor pane target underneath would focus/place the cursor through the
@@ -302,7 +307,7 @@ fn handleLeftClick(self: *App, col: u32, row: u32) !bool {
 /// prompt) and approvals keep their own focus policy.
 fn hintActionFocusesEditor(action: hints.Action) bool {
     return switch (action) {
-        .buffer_select, .buffer_close, .filetree_select, .filetree_activate, .navigator_tab, .navigator_peek_close, .note_open => true,
+        .buffer_select, .pane_buffer_select, .buffer_close, .filetree_select, .filetree_activate, .navigator_tab, .navigator_peek_close, .note_open => true,
         else => false,
     };
 }
@@ -313,6 +318,7 @@ fn hintActionFocusesEditor(action: hints.Action) bool {
 /// replace/multi-cursor state is cleared so the next key cannot act on a
 /// stale target. No new business logic: this is the same teardown Esc uses.
 fn prepareMouseAction(self: *App) void {
+    self.filetree_pending_g = false;
     if (self.state.mode == .insert) self.exitInsert();
     self.pending_window = false;
     self.pending_replace = null;
@@ -332,14 +338,26 @@ fn handleWheel(self: *App, col: u32, row: u32, dir: i64) !bool {
     if (mouseBlocked(self)) return false;
     // Never scroll the editor behind an open compact peek.
     if (self.navigatorPeekActive() and col >= nav_tabs.panel_width) return false;
-    // The embedded terminal owns the wheel while it has focus; vaxis's
-    // terminal widget has no mouse forwarding, so the safe behavior is
-    // no-op (never scroll the editor behind it).
-    if (term.supported and self.term_pane != null and self.term_pane.?.focused) return false;
     const in_rail = railContains(self, col, row);
-    // The rail is drawn above the terminal, so its rect wins when covered;
-    // elsewhere wheel over the terminal is a no-op.
-    if (!in_rail and terminalContains(self, col, row)) return false;
+    // The embedded terminal owns the wheel over its rect (focused OR pointer
+    // over it): scroll only its local history and consume the event, so the
+    // background editor never scrolls through the overlay. Alternate-screen
+    // and program-mouse-reporting children consume the event without local
+    // scrolling (the child owns the screen/pointer; we do not forward mouse
+    // events yet).
+    if (terminalContains(self, col, row)) {
+        if (self.term_pane) |*tp| {
+            if (dir < 0) {
+                _ = tp.t.wheelUp(wheel_lines);
+            } else {
+                _ = tp.t.wheelDown(wheel_lines);
+            }
+        }
+        return true;
+    }
+    // A focused terminal whose pointer is elsewhere must still not scroll
+    // the editor behind the overlay.
+    if (term.supported and self.term_pane != null and self.term_pane.?.focused) return false;
     const hit = self.mouse.hitScroll(col, row) orelse return false;
     // Inside the peek only its list scroll regions are eligible; the editor
     // pane target underneath must not scroll through the header/blank cells.
@@ -431,25 +449,57 @@ fn panePositionAt(self: *App, win_idx: usize, rect: mouse.Rect, col: u32, row: u
     const w = &self.windows.items[win_idx];
     if (w.buf >= self.buffers.items.len) return null;
     const buf = &self.buffers.items[w.buf];
-    const line_count = buf.pt.lineCount();
+    const line_count = if (buf.folds.items.len == 0) buf.pt.clampLine(w.view_top +| rect.height) + 1 else buf.pt.lineCount();
     if (line_count == 0) return null;
     if (row < rect.row or row >= rect.row + rect.height) return null;
 
     const win = self.vx.window();
-    const gutter = self.gutterWidth(line_count);
+    const gutter = self.gutterWidthFor(buf.pt.lineCountUpperBound(), rect.width);
     const content_width: u32 = @max(rect.width -| gutter, 1);
     const dr = row - rect.row;
+    const clicked_cell = col -| rect.col;
+
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const md: ?*const markdown.Layout = blk: {
+        if (self.state.mode != .normal or self.mc_active or self.em_active) break :blk null;
+        if (win_idx == self.current_win and self.markdown_frame_buf == w.buf) break :blk self.markdown_frame;
+        const hl = if (buf.hl) |*h| h else break :blk null;
+        if (hl.queries.decorations == null or hl.tree == null) break :blk null;
+        const decors = try self.visibleDecorsFor(buf, a, w.view_top, rect.height);
+        break :blk try @import("highlight.zig").markdownForRange(buf, a, win, decors, w.view_top, rect.height, content_width, null);
+    };
+    const cursor_line = buf.pt.lineOf(@min(w.cursor, buf.pt.len()));
 
     var line = @min(w.view_top, line_count - 1);
     var rem = dr + w.view_wrap;
+    // Only wrapped tables count their leading rule as skippable.
+    if (md) |layout| {
+        if (layout.get(line)) |info| {
+            if (info.wrapped_table == null and info.top_rule != null and dr == 0)
+                rem = dr;
+        }
+    }
     var target_line: u32 = line;
     var chunk: u32 = 0;
     var found = false;
     while (true) {
-        const rows = self.lineDisplayRows(win, buf, w.buf, line, content_width);
+        const rows = render.displayRowsWithMarkdown(self, win, buf, w.buf, line, content_width, md, cursor_line);
         if (rem < rows) {
             target_line = line;
-            chunk = rem;
+            const before = render.markdownTopRuleRows(md, line);
+            const start = buf.pt.lineStart(line);
+            if (rem < before or clicked_cell < gutter) return start;
+            chunk = rem - before;
+            if (md) |layout| {
+                if (layout.get(line)) |info| {
+                    if (info.wrapped_table) |table| {
+                        if (chunk >= table.rows.len) return table.end -| 1;
+                        return table.byteAt(chunk, clicked_cell - gutter);
+                    }
+                }
+            }
             found = true;
             break;
         }
@@ -461,10 +511,6 @@ fn panePositionAt(self: *App, win_idx: usize, rect: mouse.Rect, col: u32, row: u
 
     const line_start = buf.pt.lineStart(target_line);
     const line_len = buf.pt.lineTextLen(target_line);
-    const clicked_cell = col -| rect.col;
-    // Anywhere left of the text area is the gutter/line-number zone: place
-    // the cursor at the line start (vim's "click margin" behavior).
-    if (clicked_cell < gutter) return line_start;
     const text_col = clicked_cell - gutter;
 
     // Bounded line copy for the cell/byte walk. A >256 KiB line maps within
@@ -476,15 +522,12 @@ fn panePositionAt(self: *App, win_idx: usize, rect: mouse.Rect, col: u32, row: u
     defer self.alloc.free(text);
     buf.pt.copyRange(line_start, text);
 
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
     var hint_at = std.ArrayList(u32).empty;
     var hint_width = std.ArrayList(u32).empty;
     // Match the renderer's hint filter: only this window's buffer hints are
     // spliced when they belong to the focused buffer's accepted response.
     if (!self.inlay_stale and self.inlay_buf == w.buf and self.inlay_hints.items.len > 0) {
-        const hs = try self.lineHints(a, target_line);
+        const hs = self.lineHints(target_line);
         for (hs) |hint| {
             try hint_at.append(a, hint.character);
             try hint_width.append(a, self.textWidth(win, hint.label));

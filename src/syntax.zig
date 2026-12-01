@@ -10,9 +10,9 @@
 //!      (Query.Cursor.setByteRange) so screen-off tokens never materialize;
 //!   3. emit one flat `[]Span` per frame, arena-allocated, no per-token
 //!      objects (the "统一装饰管线" model).
-//! Big-file degradation: files over `SIZE_LIMIT` (100 KB — same threshold as
-//! the nvim mitigation report) get NO highlight pass at all; the caller
-//! checks `languageFor`/`overLimit` and skips the Highlighter entirely.
+//! Code buffers use a 100 KiB parse budget. Markdown uses a larger block
+//! parse budget because its tree also drives document layout; inline and
+//! fenced-language injections are still queried for the viewport.
 //!
 //! Query files: src/syntax/queries/<lang>.scm (copied verbatim from the
 //! tree-sitter-grammars repos shipped inside the tree_sitter package).
@@ -121,6 +121,8 @@ pub const Decor = struct {
         fence,
         fence_delimiter,
         fence_info,
+        fence_content,
+        fence_continuation,
         /// Block-level table and its header/body separator.
         table,
         table_delimiter,
@@ -156,8 +158,11 @@ const ByteRange = struct {
 /// while the text is syntactically broken. Identifiers render as variables,
 /// everything else stays default. `start_byte` anchors the slice back into
 /// the document so emitted spans use absolute byte offsets.
-fn fallbackLex(text: []const u8, start_byte: u32, arena: std.mem.Allocator, out: *std.ArrayList(Span)) !void {
+fn fallbackLex(text: []const u8, start_byte: u32, arena: std.mem.Allocator, out: *std.ArrayList(Span), zig: bool) !void {
     var i: usize = 0;
+    var parens: usize = 0;
+    var parameters: ?usize = null;
+    var pending_fn = false;
     while (i < text.len) {
         const c = text[i];
         // line comment // … or # … (zig/python/bash)
@@ -211,13 +216,67 @@ fn fallbackLex(text: []const u8, start_byte: u32, arena: std.mem.Allocator, out:
         if (isIdentStart(c)) {
             var j = i;
             while (j < text.len and isIdentCont(text[j])) j += 1;
-            const style: Style = if (isFallbackKeyword(text[i..j])) .keyword else .variable;
+            const word = text[i..j];
+            var after = j;
+            while (after < text.len and std.ascii.isWhitespace(text[after])) after += 1;
+            const next = if (after < text.len) text[after] else 0;
+            var before = i;
+            while (before > 0 and std.ascii.isWhitespace(text[before - 1])) before -= 1;
+            const prev = if (before > 0) text[before - 1] else 0;
+            const style: Style = if (!zig)
+                (if (isFallbackKeyword(word)) .keyword else .variable)
+            else if (std.mem.eql(u8, word, "true") or std.mem.eql(u8, word, "false"))
+                .boolean
+            else if (isZigPrimitive(word))
+                .type
+            else if (std.mem.eql(u8, word, "null") or std.mem.eql(u8, word, "undefined") or std.mem.eql(u8, word, "unreachable"))
+                .constant
+            else if (isFallbackKeyword(word))
+                .keyword
+            else if (next == '(')
+                .function
+            else if (next == ':' and parameters != null)
+                .parameter
+            else if (prev == '.')
+                .property
+            else if (word[0] >= 'A' and word[0] <= 'Z')
+                .type
+            else
+                .variable;
+            if (zig and std.mem.eql(u8, word, "fn")) pending_fn = true;
             try out.append(arena, .{ .start = start_byte + @as(u32, @intCast(i)), .end = start_byte + @as(u32, @intCast(j)), .style = style });
             i = j;
             continue;
         }
+        if (zig) switch (c) {
+            '(' => {
+                parens += 1;
+                if (pending_fn) {
+                    parameters = parens;
+                    pending_fn = false;
+                }
+            },
+            ')' => {
+                if (parameters == parens) parameters = null;
+                parens -|= 1;
+            },
+            '{', ';' => {
+                pending_fn = false;
+                parameters = null;
+            },
+            else => {},
+        };
         i += 1;
     }
+}
+
+fn isZigPrimitive(word: []const u8) bool {
+    for ([_][]const u8{ "void", "bool", "type", "anytype", "anyopaque", "anyerror", "noreturn", "usize", "isize", "comptime_int", "comptime_float" }) |name| {
+        if (std.mem.eql(u8, word, name)) return true;
+    }
+    if (word.len < 2 or (word[0] != 'u' and word[0] != 'i' and word[0] != 'f')) return false;
+    for (word[1..]) |b| if (b < '0' or b > '9') return false;
+    return true;
 }
 
 fn isIdentStart(c: u8) bool {
@@ -251,8 +310,12 @@ fn isFallbackKeyword(word: []const u8) bool {
     return false;
 }
 
-/// Files larger than this get no syntax pass (see file header).
+/// Default syntax budget, also used for the file picker's bounded read.
 pub const SIZE_LIMIT: usize = 100 * 1024;
+
+pub fn bufferSizeLimit(language: []const u8) usize {
+    return if (std.mem.eql(u8, language, "markdown")) 1024 * 1024 else SIZE_LIMIT;
+}
 
 /// Resolve a filetype (from `filetypeOf`) to a tree-sitter language name.
 /// Returns null when no grammar is bundled for this filetype.
@@ -358,13 +421,13 @@ fn isBracketCapture(name: []const u8) bool {
 /// text. Returns true when the pattern has no predicates or all of them hold;
 /// false (rejecting the capture) when any predicate fails or is unsupported.
 fn matchPredicates(self: *Highlighter, match: treez.Query.Match, text: []const u8) bool {
-    const preds = self.query.getPredicatesForPattern(match.pattern_index);
+    const preds = self.queries.highlight.getPredicatesForPattern(match.pattern_index);
     if (preds.len == 0) return true;
     var i: usize = 0;
     while (i < preds.len) {
         // each predicate: [string op] [capture|string args...] [done]
         if (preds[i].type != .string) return false;
-        const op = self.query.getStringValueForId(preds[i].value_id);
+        const op = self.queries.highlight.getStringValueForId(preds[i].value_id);
         i += 1;
         var cap_id: ?u32 = null;
         var str_values: [4][]const u8 = undefined;
@@ -374,7 +437,7 @@ fn matchPredicates(self: *Highlighter, match: treez.Query.Match, text: []const u
                 .capture => cap_id = preds[i].value_id,
                 .string => {
                     if (nstr < str_values.len) {
-                        str_values[nstr] = self.query.getStringValueForId(preds[i].value_id);
+                        str_values[nstr] = self.queries.highlight.getStringValueForId(preds[i].value_id);
                     }
                     nstr += 1;
                 },
@@ -382,6 +445,10 @@ fn matchPredicates(self: *Highlighter, match: treez.Query.Match, text: []const u
             }
         }
         i += 1; // skip .done
+        // #set! attaches query metadata (e.g. Zig string priority 95),
+        // not a predicate requiring a capture. Rejecting it silently
+        // removed valid strings, which only reappeared in ERROR fallback.
+        if (std.mem.eql(u8, op, "set!")) continue;
         const cid = cap_id orelse return false;
         // the captured node's text within the document
         var value: ?[]const u8 = null;
@@ -553,7 +620,9 @@ fn depthOf(node: treez.Node, depths: *const std.AutoHashMap(*const anyopaque, u3
 pub const Highlighter = struct {
     allocator: std.mem.Allocator,
     parser: *treez.Parser,
-    query: *treez.Query,
+    // Queries are immutable after compilation. Open buffers of the same
+    // language share them; parsers, trees and cursors stay buffer-local.
+    queries: *Queries,
     /// Language name ("zig", "rust", …) — used by tests and deinit.
     lang_name: []const u8,
     /// Last parsed tree (null before the first parse).
@@ -563,6 +632,11 @@ pub const Highlighter = struct {
     /// points corrupt tree-sitter's internal position metadata and can drift
     /// the highlight spans after a burst of edits.
     prev_text: std.ArrayList(u8) = .empty,
+    /// Zig delimiter colors follow lexical nesting, not the parser's
+    /// recovery-wrapper depth. Cached once per text edit, never per frame.
+    zig_brackets: std.ArrayList(struct { byte: u32, style: Style }) = .empty,
+    zig_brackets_valid: bool = false,
+    is_injection: bool = false,
     /// Byte offset of every line start in prev_text (line_starts[0] == 0),
     /// kept in sync by reparse/reparseEdit. Turns the row/col lookup
     /// tree.edit() needs into a binary search — the naive alternative
@@ -576,14 +650,8 @@ pub const Highlighter = struct {
     /// for (inline) nodes + one per fence language). Owned keys and values.
     /// One level deep: children never carry injections of their own.
     children: std.StringHashMap(*Highlighter),
-    /// Injection pattern query (src/syntax/queries/<lang>.injections.scm) —
-    /// null for languages without injections.
-    inj_query: ?*treez.Query = null,
     /// Reusable cursor for the injection query (created on first sync).
     inj_cursor: ?*treez.Query.Cursor = null,
-    /// Decoration query (syntax/queries/<lang>.decor.scm, "@md.*" captures)
-    /// — markdown and markdown_inline only, null elsewhere.
-    decor_query: ?*treez.Query = null,
     /// Reusable cursor for the decoration query.
     decor_cursor: ?*treez.Query.Cursor = null,
     /// Injection sync state (see ensureInjections): children re-parse when
@@ -592,6 +660,13 @@ pub const Highlighter = struct {
     inj_dirty: bool = true,
     inj_start: u32 = 0,
     inj_end: u32 = 0,
+
+    const Queries = struct {
+        highlight: *treez.Query,
+        injections: ?*treez.Query,
+        decorations: ?*treez.Query,
+        refs: usize = 1,
+    };
 
     /// Grammars with a bundled query file (src/syntax/queries/<lang>.scm).
     const LANGUAGES = [_][]const u8{
@@ -611,32 +686,42 @@ pub const Highlighter = struct {
 
     fn initLang(allocator: std.mem.Allocator, comptime lang: []const u8) !Highlighter {
         const language = try treez.Language.get(lang);
-        var parser = try treez.Parser.create();
-        errdefer parser.destroy();
-        try parser.setLanguage(language);
         var error_offset: u32 = 0;
         const query = try treez.Query.create(language, @embedFile("syntax/queries/" ++ lang ++ ".scm"), &error_offset);
         errdefer query.destroy();
-        var inj_query: ?*treez.Query = null;
-        // markdown is a two-parser grammar: the block tree's (inline) nodes
-        // and fenced code blocks are re-parsed by child languages
-        // (markdown_inline, the fence's language) via included ranges.
-        if (comptime std.mem.eql(u8, lang, "markdown")) {
-            inj_query = try treez.Query.create(language, @embedFile("syntax/queries/markdown.injections.scm"), &error_offset);
-        }
-        var decor_query: ?*treez.Query = null;
-        if (comptime std.mem.eql(u8, lang, "markdown") or std.mem.eql(u8, lang, "markdown_inline")) {
-            decor_query = try treez.Query.create(language, @embedFile("syntax/queries/" ++ lang ++ ".decor.scm"), &error_offset);
-        }
+        const injections: ?*treez.Query = if (comptime std.mem.eql(u8, lang, "markdown"))
+            try treez.Query.create(language, @embedFile("syntax/queries/markdown.injections.scm"), &error_offset)
+        else
+            null;
+        errdefer if (injections) |q| q.destroy();
+        const decorations: ?*treez.Query = if (comptime std.mem.eql(u8, lang, "markdown") or std.mem.eql(u8, lang, "markdown_inline"))
+            try treez.Query.create(language, @embedFile("syntax/queries/" ++ lang ++ ".decor.scm"), &error_offset)
+        else
+            null;
+        errdefer if (decorations) |q| q.destroy();
+        const queries = try allocator.create(Queries);
+        errdefer allocator.destroy(queries);
+        queries.* = .{ .highlight = query, .injections = injections, .decorations = decorations };
+        return initParser(allocator, lang, language, queries);
+    }
+
+    fn initParser(allocator: std.mem.Allocator, lang: []const u8, language: *const treez.Language, queries: *Queries) !Highlighter {
+        const parser = try treez.Parser.create();
+        errdefer parser.destroy();
+        try parser.setLanguage(language);
         return .{
             .allocator = allocator,
             .parser = parser,
-            .query = query,
+            .queries = queries,
             .lang_name = lang,
             .children = std.StringHashMap(*Highlighter).init(allocator),
-            .inj_query = inj_query,
-            .decor_query = decor_query,
         };
+    }
+
+    pub fn forAnotherBuffer(self: *const Highlighter) !Highlighter {
+        const other = try initParser(self.allocator, self.lang_name, self.parser.getLanguage().?, self.queries);
+        self.queries.refs += 1;
+        return other;
     }
 
     pub fn deinit(self: *Highlighter) void {
@@ -648,14 +733,19 @@ pub const Highlighter = struct {
         }
         self.children.deinit();
         if (self.decor_cursor) |c| c.destroy();
-        if (self.decor_query) |q| q.destroy();
         if (self.inj_cursor) |c| c.destroy();
-        if (self.inj_query) |q| q.destroy();
         self.prev_text.deinit(self.allocator);
+        self.zig_brackets.deinit(self.allocator);
         self.line_starts.deinit(self.allocator);
         if (self.tree) |t| t.destroy();
         if (self.cursor) |c| c.destroy();
-        self.query.destroy();
+        self.queries.refs -= 1;
+        if (self.queries.refs == 0) {
+            self.queries.highlight.destroy();
+            if (self.queries.injections) |q| q.destroy();
+            if (self.queries.decorations) |q| q.destroy();
+            self.allocator.destroy(self.queries);
+        }
         self.parser.destroy();
     }
 
@@ -683,10 +773,27 @@ pub const Highlighter = struct {
         self.inj_dirty = true;
     }
 
+    /// Coalesce a batch of edits from the same document into one replacement.
+    /// Only the common prefix and suffix can be reused. Expand endpoints to
+    /// whole UTF-8 characters when the edit shares part of a code point.
+    pub fn reparseChanges(self: *Highlighter, text: []const u8) !void {
+        if (self.tree == null) return self.reparse(text);
+        const old = self.prev_text.items;
+        var start = std.mem.findDiff(u8, old, text) orelse return;
+        while (start > 0 and ((start < old.len and old[start] & 0xc0 == 0x80) or
+            (start < text.len and text[start] & 0xc0 == 0x80))) start -= 1;
+        var suffix: usize = 0;
+        const limit = @min(old.len, text.len) - start;
+        while (suffix < limit and old[old.len - suffix - 1] == text[text.len - suffix - 1]) suffix += 1;
+        while (suffix > 0 and text[text.len - suffix] & 0xc0 == 0x80) suffix -= 1;
+        try self.reparseEdit(@intCast(start), @intCast(old.len - suffix), @intCast(text.len - suffix), text);
+    }
+
     /// Full reset of the owned text copy and its line index (buffer switch,
     /// multi-edit fallback). One pass over `text`; per-edit updates use the
     /// incremental path in reparseEdit instead.
     fn setPrevText(self: *Highlighter, text: []const u8) !void {
+        self.zig_brackets_valid = false;
         self.prev_text.clearRetainingCapacity();
         try self.prev_text.appendSlice(self.allocator, text);
         self.line_starts.clearRetainingCapacity();
@@ -736,6 +843,7 @@ pub const Highlighter = struct {
         if (self.tree) |old| old.destroy();
         self.tree = new_tree;
         if (!patched) try self.setPrevText(text);
+        self.zig_brackets_valid = false;
         // Injection children: keep their trees incrementally VALID (same
         // InputEdit + text patch) but don't parse yet — the actual child
         // parse happens lazily in ensureInjections, scoped to the visible
@@ -865,7 +973,7 @@ pub const Highlighter = struct {
     /// (dirty, range): the render loop's span+decor pair for the same
     /// viewport syncs once.
     fn ensureInjections(self: *Highlighter, start_byte: u32, end_byte: u32) !void {
-        const q = self.inj_query orelse return;
+        const q = self.queries.injections orelse return;
         if (self.tree == null) return;
         if (!self.inj_dirty and self.inj_start == start_byte and self.inj_end == end_byte) return;
         self.inj_dirty = false;
@@ -969,6 +1077,7 @@ pub const Highlighter = struct {
     /// block tree got (reparseEdit patches child trees in lockstep), so the
     /// incremental parse is always valid.
     fn syncRanges(self: *Highlighter, ranges: []const treez.Range, text: []const u8) !void {
+        self.is_injection = true;
         _ = ts_parser_set_included_ranges(self.parser, ranges.ptr, @intCast(ranges.len));
         if (self.tree == null) try self.setPrevText(text);
         const new_tree = self.parser.parseString(self.tree, text) catch {
@@ -978,6 +1087,60 @@ pub const Highlighter = struct {
         };
         if (self.tree) |old| old.destroy();
         self.tree = new_tree;
+    }
+
+    fn ensureZigBrackets(self: *Highlighter) !void {
+        if (self.zig_brackets_valid or self.is_injection or !std.mem.eql(u8, self.lang_name, "zig")) return;
+        self.zig_brackets.clearRetainingCapacity();
+        // Sentinel in unused capacity avoids copying the document for the
+        // compiler lexer. It skips comments, strings and multiline strings.
+        try self.prev_text.ensureUnusedCapacity(self.allocator, 1);
+        self.prev_text.unusedCapacitySlice()[0] = 0;
+        const text = self.prev_text.items.ptr[0..self.prev_text.items.len :0];
+        var lexer = std.zig.Tokenizer.init(text);
+        var stack = std.ArrayList(std.zig.Token.Tag).empty;
+        defer stack.deinit(self.allocator);
+        while (true) {
+            const token = lexer.next();
+            var depth: usize = stack.items.len;
+            switch (token.tag) {
+                .eof => break,
+                .l_paren, .l_brace, .l_bracket => try stack.append(self.allocator, token.tag),
+                .r_paren, .r_brace, .r_bracket => {
+                    const open: std.zig.Token.Tag = switch (token.tag) {
+                        .r_paren => .l_paren,
+                        .r_brace => .l_brace,
+                        else => .l_bracket,
+                    };
+                    var i = stack.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (stack.items[i] == open) {
+                            depth = i;
+                            stack.shrinkRetainingCapacity(i);
+                            break;
+                        }
+                    }
+                },
+                .pipe => {}, // payload |name| captures, not bitwise operators
+                else => continue,
+            }
+            // Retain the existing top-level Zig palette phase (fn f()).
+            try self.zig_brackets.append(self.allocator, .{ .byte = @intCast(token.loc.start), .style = bracketStyle(@intCast(3 + depth)) });
+        }
+        self.zig_brackets_valid = true;
+    }
+
+    fn zigBracketStyle(self: *const Highlighter, byte: u32) ?Style {
+        if (!self.zig_brackets_valid or self.is_injection) return null;
+        var lo: usize = 0;
+        var hi = self.zig_brackets.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.zig_brackets.items[mid].byte < byte) lo = mid + 1 else hi = mid;
+        }
+        if (lo < self.zig_brackets.items.len and self.zig_brackets.items[lo].byte == byte) return self.zig_brackets.items[lo].style;
+        return null;
     }
 
     /// Run the highlight query over [start_byte, end_byte) and append spans
@@ -991,6 +1154,7 @@ pub const Highlighter = struct {
     /// steps ≈ 7ms/frame on token-dense code, the dominant frame cost.
     pub fn spansInRange(self: *Highlighter, start_byte: u32, end_byte: u32, arena: std.mem.Allocator, out: *std.ArrayList(Span)) !void {
         if (self.tree == null) return;
+        try self.ensureZigBrackets();
         const text = self.prev_text.items;
         try self.ensureInjections(start_byte, end_byte);
         // one walk over the visible subtree: ERROR ranges (for the fallback
@@ -1018,6 +1182,53 @@ pub const Highlighter = struct {
             try child.walkVisible(start_byte, end_byte, arena, &cerrs, &cdepths);
             try child.queryInto(start_byte, end_byte, arena, out, &cdepths);
         }
+        // tree-sitter's error recovery can swallow whole regions (e.g. typing
+        // "1;j" — a syntax error — makes the ERROR node cover "const y" on the
+        // NEXT line, so the keyword loses its capture). Fall back to a cheap
+        // per-line lexer INSIDE ERROR nodes so keywords/strings/comments/numbers
+        // keep their colors while the text is syntactically broken. The lexer
+        // runs only on ERROR ranges intersecting the visible range, so the
+        // O(visible) contract holds.
+        // Recovery is a lower-priority layer. Preserve specific query
+        // captures (parameters, calls, types, strings, etc.) even when a
+        // surrounding ERROR node expands while typing an incomplete type.
+        // Generic @variable is deliberately not coverage: the lexer can
+        // recover a swallowed keyword that the parser called an identifier.
+        var covered = std.ArrayList(Span).empty;
+        defer covered.deinit(arena);
+        for (out.items) |sp| {
+            // Zig recovery can misparse a function parameter as a block
+            // label. The lexical function-header context can repair that.
+            if (sp.style == .variable or (sp.style == .label and std.mem.eql(u8, self.lang_name, "zig"))) continue;
+            try covered.append(arena, sp);
+        }
+        std.mem.sort(Span, covered.items, {}, lessThan);
+        var fallback = std.ArrayList(Span).empty;
+        defer fallback.deinit(arena);
+        for (errs.items) |r| {
+            if (r.end <= r.start) continue;
+            if (r.end > text.len) continue;
+            // an ERROR node can span to the end of the file (unclosed
+            // string/comment while typing); the fallback lexer must run only
+            // on the visible slice, or every frame costs O(file)
+            const lo = @max(r.start, start_byte);
+            const hi = @min(r.end, end_byte);
+            if (hi <= lo) continue;
+            try fallbackLex(text[lo..hi], lo, arena, &fallback, std.mem.eql(u8, self.lang_name, "zig"));
+        }
+        var ci: usize = 0;
+        for (fallback.items) |sp| {
+            var pos = sp.start;
+            while (ci < covered.items.len and covered.items[ci].end <= pos) ci += 1;
+            var c = ci;
+            while (c < covered.items.len and covered.items[c].start < sp.end) : (c += 1) {
+                const cover = covered.items[c];
+                if (cover.start > pos) try out.append(arena, .{ .start = pos, .end = @min(cover.start, sp.end), .style = sp.style });
+                pos = @max(pos, cover.end);
+                if (pos >= sp.end) break;
+            }
+            if (pos < sp.end) try out.append(arena, .{ .start = pos, .end = sp.end, .style = sp.style });
+        }
         // Same byte range can be captured by several patterns (the catch-all
         // `(identifier) @variable` plus the specific one). Our query files
         // list the specific captures AFTER the catch-all, so the LAST
@@ -1034,6 +1245,8 @@ pub const Highlighter = struct {
                 const sp = out.items[i];
                 const key = Key{ .start = sp.start, .end = sp.end };
                 if (seen.get(key)) |idx| {
+                    // A generic fallback must not erase a real block label.
+                    if (out.items[idx].style == .label and sp.style == .variable) continue;
                     out.items[idx] = sp; // later capture wins
                 } else {
                     seen.put(key, write) catch {};
@@ -1042,24 +1255,6 @@ pub const Highlighter = struct {
                 }
             }
             out.shrinkRetainingCapacity(write);
-        }
-        // tree-sitter's error recovery can swallow whole regions (e.g. typing
-        // "1;j" — a syntax error — makes the ERROR node cover "const y" on the
-        // NEXT line, so the keyword loses its capture). Fall back to a cheap
-        // per-line lexer INSIDE ERROR nodes so keywords/strings/comments/numbers
-        // keep their colors while the text is syntactically broken. The lexer
-        // runs only on ERROR ranges intersecting the visible range, so the
-        // O(visible) contract holds.
-        for (errs.items) |r| {
-            if (r.end <= r.start) continue;
-            if (r.end > text.len) continue;
-            // an ERROR node can span to the end of the file (unclosed
-            // string/comment while typing); the fallback lexer must run only
-            // on the visible slice, or every frame costs O(file)
-            const lo = @max(r.start, start_byte);
-            const hi = @min(r.end, end_byte);
-            if (hi <= lo) continue;
-            try fallbackLex(text[lo..hi], lo, arena, out);
         }
         std.mem.sort(Span, out.items, {}, lessThan);
     }
@@ -1071,13 +1266,14 @@ pub const Highlighter = struct {
     /// over their own tree and query.
     fn queryInto(self: *Highlighter, start_byte: u32, end_byte: u32, arena: std.mem.Allocator, out: *std.ArrayList(Span), depths: *const std.AutoHashMap(*const anyopaque, u32)) !void {
         const tree = self.tree orelse return;
+        try self.ensureZigBrackets();
         const text = self.prev_text.items;
         const cursor = if (self.cursor) |c| c else blk: {
             self.cursor = try treez.Query.Cursor.create();
             break :blk self.cursor.?;
         };
         cursor.setByteRange(start_byte, end_byte);
-        cursor.execute(self.query, tree.getRootNode());
+        cursor.execute(self.queries.highlight, tree.getRootNode());
         while (cursor.nextCapture()) |nc| {
             const match = nc[0];
             const cap = match.captures()[nc[1]];
@@ -1087,12 +1283,12 @@ pub const Highlighter = struct {
             // (see matchPredicates). Without this, "@type" with a
             // `#lua-match? "^[A-Z_]..."` predicate matches EVERY identifier.
             if (!matchPredicates(self, match, text)) continue;
-            const name = self.query.getCaptureNameForId(cap.id);
+            const name = self.queries.highlight.getCaptureNameForId(cap.id);
             // rainbow brackets: "@punctuation.bracket" spans get bracketN
             // instead of the plain .punctuation that captureStyle() would
             // fold them to (it collapses dotted suffixes onto the base).
             const style: Style = if (isBracketCapture(name))
-                bracketStyle(depthOf(cap.node, depths))
+                self.zigBracketStyle(cap.node.getStartByte()) orelse bracketStyle(depthOf(cap.node, depths))
             else
                 captureStyle(name);
             if (style == .default) continue;
@@ -1127,7 +1323,7 @@ pub const Highlighter = struct {
     /// The decoration-query pass over [start_byte, end_byte) for ONE tree.
     /// No predicates in the decor queries, so no matchPredicates here.
     fn decorQueryInto(self: *Highlighter, start_byte: u32, end_byte: u32, arena: std.mem.Allocator, out: *std.ArrayList(Decor)) !void {
-        const q = self.decor_query orelse return;
+        const q = self.queries.decorations orelse return;
         const tree = self.tree orelse return;
         const text = self.prev_text.items;
         const cursor = if (self.decor_cursor) |c| c else blk: {
@@ -1163,6 +1359,10 @@ pub const Highlighter = struct {
                 try out.append(arena, .{ .start = s, .end = e, .kind = .fence_delimiter });
             } else if (std.mem.eql(u8, name, "md.fence_info")) {
                 try out.append(arena, .{ .start = s, .end = e, .kind = .fence_info });
+            } else if (std.mem.eql(u8, name, "md.fence_content")) {
+                try out.append(arena, .{ .start = s, .end = e, .kind = .fence_content });
+            } else if (std.mem.eql(u8, name, "md.fence_continuation")) {
+                try out.append(arena, .{ .start = s, .end = e, .kind = .fence_continuation });
             } else if (std.mem.eql(u8, name, "md.table")) {
                 try out.append(arena, .{ .start = s, .end = e, .kind = .table });
             } else if (std.mem.eql(u8, name, "md.table_delimiter")) {
@@ -1593,6 +1793,44 @@ test "highlight: markdown fence injection — zig fence content gets zig colors"
     try std.testing.expectEqual(Style.keyword, spanAt(spans.items, const_at).?);
     const one_at: u32 = @intCast(std.mem.indexOf(u8, src, "1").?);
     try std.testing.expectEqual(Style.number, spanAt(spans.items, one_at).?);
+}
+
+test "batched edits and undo match a fresh Markdown parse including injections" {
+    const a = std.testing.allocator;
+    var live = try Highlighter.init(a, "markdown");
+    defer live.deinit();
+    var reference = try Highlighter.init(a, "markdown");
+    defer reference.deinit();
+    const initial = "# Hé\r\n\r\n**one** and `two`\r\n\r\n```zig\r\nconst x = 12;\r\n```\r\n";
+    for ([_][]const u8{
+        initial,
+        "# Hê\r\n\r\n**one** and `two`\r\n\r\n```zig\r\nconst x = 12;\r\n```\r\n",
+        "## 中文\n\n*one* and `two`\n\n```zig\nconst s = \"中\";\n```\n",
+        initial, // undo a batch whose edits span multiple nodes
+        initial, // zero net change
+        "",
+        initial,
+    }) |text| {
+        try live.reparseChanges(text);
+        try reference.reparse(text);
+        try std.testing.expectEqualStrings(text, live.prev_text.items);
+        try expectPointsEqual(text, &live);
+        var actual = std.ArrayList(Span).empty;
+        defer actual.deinit(a);
+        var expected = std.ArrayList(Span).empty;
+        defer expected.deinit(a);
+        const end: u32 = @intCast(text.len);
+        try live.spansInRange(0, end, a, &actual);
+        try reference.spansInRange(0, end, a, &expected);
+        try std.testing.expectEqualSlices(Span, expected.items, actual.items);
+        var decorations = std.ArrayList(Decor).empty;
+        defer decorations.deinit(a);
+        var fresh = std.ArrayList(Decor).empty;
+        defer fresh.deinit(a);
+        try live.decorInRange(0, end, a, &decorations);
+        try reference.decorInRange(0, end, a, &fresh);
+        try std.testing.expectEqualDeep(fresh.items, decorations.items);
+    }
 }
 
 test "highlight: markdown inline injection survives incremental edits" {
@@ -2105,4 +2343,114 @@ test "scopeAt: nested call/initializer wrappers are transparent (build.zig case)
     const in_imports = std.mem.indexOf(u8, src, ".{ .name").?;
     const sc2 = hl.scopeAt(@intCast(in_imports)).?;
     try std.testing.expectEqual(@as(u32, 12), sc2.indent_col);
+}
+
+test "highlight stability: incomplete slice argument must not override recovered captures" {
+    const a = std.testing.allocator;
+    const tail =
+        \\)
+        \\        while (try self.reader().takeDelimiter('\n')) |line| {}
+        \\    }
+        \\};
+        \\pub fn main(init: std.process.Init) !void {
+        \\    const result = count_lines(init.io);
+        \\    std.debug.print("{d}\n", .{result});
+        \\}
+        \\pub fn count_lines(reader: Io.File.Reader) !usize {
+        \\    var total: usize = 0;
+        \\    while (try reader.takeDelimiter('\n')) |_| { total += 1; }
+        \\    return total;
+        \\}
+        \\
+    ;
+    for ([_][]const u8{ "", "[", "[]", "[]u8" }) |arg| {
+        const src = try std.fmt.allocPrint(a, "const std = @import(\"std\");\nconst Stdio = struct {{\n    pub fn read_lines(self: *Stdio, allocator: std.mem.Allocator) ![][]u8 {{\n        var lines: std.ArrayList({s}{s}", .{ arg, tail });
+        defer a.free(src);
+        var hl = try Highlighter.init(a, "zig");
+        defer hl.deinit();
+        try hl.reparse(src);
+        var spans = std.ArrayList(Span).empty;
+        defer spans.deinit(a);
+        try hl.spansInRange(0, @intCast(src.len), a, &spans);
+        for ([_]struct { needle: []const u8, expected: Style }{
+            .{ .needle = "allocator: std", .expected = .parameter },
+            .{ .needle = "main(init", .expected = .function },
+            .{ .needle = "init: std", .expected = .parameter },
+            .{ .needle = "count_lines(init", .expected = .function },
+            .{ .needle = "print(\"", .expected = .function },
+            .{ .needle = "reader: Io", .expected = .parameter },
+        }) |check| {
+            const pos: u32 = @intCast(std.mem.indexOf(u8, src, check.needle).?);
+            const actual = spanAt(spans.items, pos);
+            if (actual != check.expected) std.debug.print("slice arg '{s}': '{s}' expected {s}, got {any}\n", .{ arg, check.needle, @tagName(check.expected), actual });
+            try std.testing.expectEqual(check.expected, actual);
+        }
+    }
+}
+
+test "highlight stability: lexical bracket pairs ignore quotes comments and incomplete inner delimiters" {
+    const a = std.testing.allocator;
+    var hl = try Highlighter.init(a, "zig");
+    defer hl.deinit();
+    const prefix = "fn edit() void {\n    call(";
+    const suffix = ")\n}\nfn untouched(value: u8) void {\n    const s = \"[(}]\"; // {[\n    _ = value;\n}\n";
+    var previous: []const u8 = "";
+    for ([_][]const u8{ "", "[", "[]", "[]u8", "u8", "" }) |argument| {
+        const text = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, argument, suffix });
+        defer a.free(text);
+        if (hl.tree == null) {
+            try hl.reparse(text);
+        } else {
+            try hl.reparseEdit(@intCast(prefix.len), @intCast(prefix.len + previous.len), @intCast(prefix.len + argument.len), text);
+        }
+        previous = argument;
+        var spans = std.ArrayList(Span).empty;
+        defer spans.deinit(a);
+        try hl.spansInRange(0, @intCast(text.len), a, &spans);
+        const body = std.mem.indexOf(u8, text, "void {\n    const s").? + 5;
+        try std.testing.expectEqual(Style.bracket3, spanAt(spans.items, @intCast(body)).?);
+        const close: u32 = @intCast(text.len - 2);
+        try std.testing.expectEqual(Style.bracket3, spanAt(spans.items, close).?);
+        const cache = hl.zig_brackets.items.ptr;
+        spans.clearRetainingCapacity();
+        try hl.spansInRange(@intCast(body), @intCast(text.len), a, &spans);
+        try std.testing.expectEqual(cache, hl.zig_brackets.items.ptr);
+        // Unlike frozen old spans, changing code to a string must recolor it.
+        const quoted = std.mem.indexOf(u8, text, "[(}]").?;
+        if (spanAt(spans.items, @intCast(quoted)) != .string) {
+            std.debug.print("argument={s} quoted={d} body={d}\n", .{ argument, quoted, body });
+            dumpSpans(text, spans.items);
+        }
+        try std.testing.expectEqual(@as(?Style, .string), spanAt(spans.items, @intCast(quoted)));
+    }
+}
+
+test "same-language buffers share immutable queries and retain independent parse state" {
+    const a = std.testing.allocator;
+    var first = try Highlighter.init(a, "markdown");
+    var second = first.forAnotherBuffer() catch |err| {
+        first.deinit();
+        return err;
+    };
+    defer second.deinit();
+    {
+        defer first.deinit();
+        try std.testing.expect(first.queries == second.queries);
+        try std.testing.expect(first.parser != second.parser);
+        try first.reparse("# First\n");
+        try second.reparse("**Second**\n");
+        try std.testing.expect(first.tree != second.tree);
+        try std.testing.expectEqualStrings("# First\n", first.prev_text.items);
+    }
+    var reference = try Highlighter.init(a, "markdown");
+    defer reference.deinit();
+    try reference.reparse("**Second**\n");
+    var actual = std.ArrayList(Span).empty;
+    var expected = std.ArrayList(Span).empty;
+    defer actual.deinit(a);
+    defer expected.deinit(a);
+    try second.spansInRange(0, 11, a, &actual);
+    try reference.spansInRange(0, 11, a, &expected);
+    try std.testing.expect(actual.items.len > 0);
+    try std.testing.expectEqualSlices(Span, expected.items, actual.items);
 }

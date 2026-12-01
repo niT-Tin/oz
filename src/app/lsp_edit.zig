@@ -9,6 +9,8 @@ const buffer = @import("../buffer/root.zig");
 const workspace_edit = @import("../lsp/workspace_edit.zig");
 const edit_range = @import("../editor/edit_range.zig");
 const indent = @import("../editor/indent.zig");
+const fold = @import("../editor/fold.zig");
+const inlay_edit = @import("highlight.zig");
 const autil = @import("util.zig");
 
 const app_mod = @import("../app.zig");
@@ -141,16 +143,22 @@ const EditPlan = struct {
     /// Borrows the prepared undo group's owned after bytes (which move into
     /// the buffer history on commit), and stays valid through LSP sync.
     text: []const u8,
+    before: []const u8,
     buffer_index: ?usize,
     prepared: workspace_edit.Prepared,
     new_buffer: ?App.Buffer = null,
     installed: bool = false,
+    /// Closed folds carried through this whole-document replacement,
+    /// re-anchored against the prepared text BEFORE installation (no
+    /// fallible work may run after the first buffer is installed).
+    folds: ?std.ArrayList(fold.Closed) = null,
 
     fn deinit(self: *EditPlan, app: *App) void {
         if (self.path) |p| app.alloc.free(p);
         app.alloc.free(self.buffer_uri);
         if (!self.installed) self.prepared.deinit(app.alloc);
         if (self.new_buffer) |*b| app.deinitBuffer(b);
+        if (self.folds) |*f| f.deinit(app.alloc);
     }
 };
 
@@ -225,6 +233,26 @@ fn planDocument(self: *App, doc: workspace_edit.Document) !?EditPlan {
         break :blk text;
     };
     defer self.alloc.free(old);
+    if (self.lsp_client) |client| {
+        if (index) |i| {
+            const b = &self.buffers.items[i];
+            if (!client.isDocOpen(buffer_uri)) {
+                // A fresh server calculated this unversioned edit against
+                // disk. Unsaved changes in a hidden buffer may shift even
+                // ranges that are still in bounds. Publish the real buffer
+                // and refuse the whole response; a retry has new coordinates.
+                const disk = try @import("lsp.zig").readSyncBaseline(self, buffer_path);
+                defer self.alloc.free(disk);
+                if (!std.mem.eql(u8, old, disk)) {
+                    if (client.text_sync.open_close or client.text_sync.change != .none) {
+                        try client.syncDocument(buffer_uri, disk, old);
+                        b.lsp_synced_rev = b.history.revision;
+                    }
+                    return error.StaleDocumentVersion;
+                }
+            }
+        }
+    }
     const new = try workspace_edit.replacement(self.alloc, old, doc.edits);
     defer self.alloc.free(new);
     if (std.mem.eql(u8, old, new)) return null;
@@ -239,9 +267,16 @@ fn planDocument(self: *App, doc: workspace_edit.Document) !?EditPlan {
         new_buffer.?.disk = try @import("../buffer/file.zig").Baseline.init(self.alloc, self.io, path, old);
         try workspace_edit.Prepared.reserve(&new_buffer.?.history);
     }
+    // Whole-document replacement (the Prepared swaps the piece table): carry
+    // the existing closed folds through by matching header text against the
+    // post-edit document. Precomputed here so installation stays fallible-free.
+    var planned_folds: std.ArrayList(fold.Closed) = .empty;
+    errdefer planned_folds.deinit(self.alloc);
+    if (index) |i| try planned_folds.appendSlice(self.alloc, self.buffers.items[i].folds.items);
+    if (planned_folds.items.len > 0) try fold.reanchor(self.alloc, &planned_folds, &prepared.pt);
     own_uri = false;
     own_path = false;
-    return .{ .path = path, .buffer_uri = buffer_uri, .text = prepared.group.edits.items[0].after, .buffer_index = index, .prepared = prepared, .new_buffer = new_buffer };
+    return .{ .path = path, .buffer_uri = buffer_uri, .text = prepared.group.edits.items[0].after, .before = prepared.group.edits.items[0].before, .buffer_index = index, .prepared = prepared, .new_buffer = new_buffer, .folds = planned_folds };
 }
 
 fn applyEditResponse(self: *App, result: std.json.Value) !void {
@@ -286,7 +321,16 @@ fn applyEditResponse(self: *App, result: std.json.Value) !void {
         p.installed = true;
         p.buffer_index = idx;
         b.dirty = true;
-        b.folds.clearRetainingCapacity();
+        // Closed folds from the pre-edit document, re-anchored against the
+        // new text. A plain clear here unfolded every block on each LSP
+        // workspace edit, even when the document only changed elsewhere.
+        if (p.folds) |*planned| {
+            b.folds.deinit(self.alloc);
+            b.folds = planned.*;
+            p.folds = null; // ownership moved into the buffer
+        } else {
+            b.folds.clearRetainingCapacity();
+        }
         b.syntax_revision = std.math.maxInt(u64);
         self.clearSpanCache(b);
         for (self.windows.items) |*w| if (w.buf == idx) {
@@ -304,7 +348,7 @@ fn applyEditResponse(self: *App, result: std.json.Value) !void {
         for (plans.items) |p| {
             // Use the buffer identity for both existing and newly installed
             // buffers. A response URI is not a reason to open a second copy.
-            client.syncDocument(p.buffer_uri, p.text) catch {
+            client.syncDocument(p.buffer_uri, p.before, p.text) catch {
                 // Applied text stays intact, but no later request may use a
                 // server whose hidden-document coordinates are now stale.
                 self.teardownLsp(false);
@@ -492,6 +536,13 @@ pub fn processInlay(self: *App) bool {
             continue;
         };
     }
+    // Servers can group hints by kind. Painting, wrapping and cursor placement
+    // all consume the same ordered slice; preserve server order at equal anchors.
+    std.mem.sort(app_mod.InlayHint, self.inlay_hints.items, {}, struct {
+        fn less(_: void, lhs: app_mod.InlayHint, rhs: app_mod.InlayHint) bool {
+            return lhs.line < rhs.line or (lhs.line == rhs.line and lhs.character < rhs.character);
+        }
+    }.less);
     return true;
 }
 
@@ -622,6 +673,18 @@ pub fn collectCompletionWords(self: *App, keep_sel: bool) !void {
         pending.clearRetainingCapacity();
     }
 
+    // Refresh replaces the previous snapshot. Appending here accumulated the
+    // old prefix's candidates on every keystroke (and kept non-matches alive).
+    const selected = if (keep_sel and self.completion_user_navigated and self.completion_sel < self.completion_words.items.len)
+        try self.alloc.dupe(u8, self.completion_words.items[self.completion_sel].label)
+    else
+        null;
+    defer if (selected) |label| self.alloc.free(label);
+    for (self.completion_words.items) |*item| item.deinit(self.alloc);
+    self.completion_words.clearRetainingCapacity();
+    self.completion_generation +%= 1;
+    self.completion_doc_scroll = 0;
+
     // (word, count) pairs, sorted by count desc then word asc
     const Pair = struct { word: []const u8, count: u32 };
     var pairs = std.ArrayList(Pair).empty;
@@ -649,9 +712,18 @@ pub fn collectCompletionWords(self: *App, keep_sel: bool) !void {
     var k: usize = 0;
     while (k < limit) : (k += 1) {
         const w = try self.alloc.dupe(u8, pairs.items[k].word);
-        try self.completion_words.append(self.alloc, .{ .label = w, .kind = 0 });
+        try self.completion_words.append(self.alloc, .{ .source = .buffer, .label = w, .kind = 0 });
     }
-    if (!keep_sel) self.completion_sel = 0;
+    self.completion_sel = 0;
+    if (selected) |label| {
+        for (self.completion_words.items, 0..) |item, index| {
+            if (std.mem.eql(u8, item.label, label)) {
+                self.completion_sel = index;
+                break;
+            }
+        }
+    }
+    self.completion_active = self.completion_words.items.len > 0;
 }
 
 /// Count one occurrence of `word` (skipping the word currently being
@@ -683,8 +755,8 @@ pub fn countCompletionWord(self: *App, counts: *std.StringHashMap(u32), word: []
     }
 }
 
-/// Enter while the menu is open: replace the typed prefix
-/// [completion_pos, cursor) with the selected word — one edit inside the
+/// Enter while the menu is open: replace the typed semantic prefix (or the
+/// full existing path basename) with the selected word — one edit inside the
 /// open insert-session undo group — then close the menu (insert stays
 /// active, the session continues). Matches the user's nvim (blink.cmp):
 /// Enter is the only accept key; Tab always inserts literal spaces.
@@ -693,21 +765,34 @@ pub fn acceptCompletion(self: *App) !void {
         self.closeCompletion();
         return;
     }
-    const word = self.completion_words.items[self.completion_sel].insertText();
+    const chosen = &self.completion_words.items[self.completion_sel];
+    const word = chosen.insertText();
+    const continue_path = chosen.source == .path and std.mem.endsWith(u8, word, "/");
     const pt = &self.cur().pt;
     const cursor = self.curCursor().*;
     const pos = @min(self.completion_pos, cursor);
+    var replace_end = cursor;
+    if (chosen.source == .path) {
+        replace_end = @min(pt.len(), @max(cursor, self.completion_path_end));
+        // Directory candidates already end in '/'. Consume an existing
+        // separator once, retaining the following component byte-for-byte.
+        if (continue_path and replace_end < pt.len() and pt.byteAt(replace_end) == '/') replace_end += 1;
+    }
     if (!self.in_insert) {
         self.cur().history.beginGroup();
         self.in_insert = true;
     }
-    // LSP range in the PRE-EDIT document: [pos, cursor) → word.
+    // LSP range in the PRE-EDIT document: [pos, replace_end) → word.
     const start_pos = self.lspPositionAt(pt, pos);
-    const end_pos = self.lspPositionAt(pt, cursor);
-    try self.cur().history.record(pt, pos, cursor - pos, word);
+    const end_pos = self.lspPositionAt(pt, replace_end);
+    const hint_offsets = inlay_edit.captureInlayOffsetsForReplace(self, pos, replace_end - pos, @intCast(word.len));
+    defer if (hint_offsets) |offsets| self.alloc.free(offsets);
+    try self.recordEdit(pos, replace_end - pos, word);
     self.curCursor().* = pos + @as(u32, @intCast(word.len));
+    if (hint_offsets) |offsets| inlay_edit.applyInlayOffsetsAfterHistory(self, offsets);
     self.markDirtyRange(start_pos, end_pos, word);
     self.closeCompletion();
+    if (continue_path) try self.maybeAutoComplete("/");
 }
 
 /// Drop the completion menu and free its candidate words (the list keeps
@@ -722,6 +807,9 @@ pub fn closeCompletion(self: *App) void {
     for (self.completion_words.items) |*it| it.deinit(self.alloc);
     self.completion_words.clearRetainingCapacity();
     self.completion_active = false;
+    self.completion_path = false;
+    self.completion_path_end = 0;
+    self.completion_path_cache.deinit(self.alloc);
     self.completion_sel = 0;
     self.completion_user_navigated = false;
     self.completion_pos = 0;
@@ -809,7 +897,7 @@ pub fn insertNewline(self: *App) !void {
     defer self.alloc.free(plan.text);
     // LSP range in the PRE-EDIT document: a pure insert at [pos, pos).
     const at = self.lspPositionAt(pt, pos);
-    try self.cur().history.record(pt, pos, 0, plan.text);
+    try self.recordEdit(pos, 0, plan.text);
     self.curCursor().* = pos + plan.cursor_after;
     self.adjustInlayHintsInsert(line, col, plan.text);
     self.markDirtyRange(at, at, plan.text);
@@ -842,7 +930,7 @@ pub fn deleteToEol(self: *App) !void {
         const deleted = try self.alloc.alloc(u8, del_len);
         defer self.alloc.free(deleted);
         pt.copyRange(cursor, deleted);
-        try self.cur().history.record(pt, cursor, line_end - cursor, "");
+        try self.recordEdit(cursor, line_end - cursor, "");
         self.adjustInlayHintsDelete(line, col, deleted);
         self.markDirtyRange(start_pos, end_pos, "");
     } else if (line_end < pt.len()) {
@@ -853,7 +941,7 @@ pub fn deleteToEol(self: *App) !void {
         pt.copyRange(line_end, term[0..term_len]);
         const start_pos = self.lspPositionAt(pt, line_end);
         const end_pos = self.lspPositionAt(pt, line_end + term_len);
-        try self.cur().history.record(pt, line_end, term_len, "");
+        try self.recordEdit(line_end, term_len, "");
         self.adjustInlayHintsDelete(line, col, term[0..term_len]);
         self.markDirtyRange(start_pos, end_pos, "");
     } else {

@@ -19,7 +19,7 @@
 //! single-file approve still edits the in-memory buffer only and leaves
 //! `:w` as the user's separate action.
 const std = @import("std");
-const disk_file = @import("../buffer/file.zig");
+const history_mod = @import("../buffer/history.zig");
 const vaxis = @import("vaxis");
 
 const app_mod = @import("../app.zig");
@@ -523,9 +523,11 @@ fn loadTargetText(self: *App, canonical: []const u8, rel: []const u8) TextOutcom
 }
 
 fn openReviewSurface(self: *App) void {
+    if (self.agent_edit.pending) |p| if (p.thread_index != self.ai.threads.active) return;
     // Show the review surface exactly like the inline assistant: rail open,
     // Changes tab, badge 1. The buffer and the file remain untouched.
     self.ensureAi() catch {};
+    self.prepareAiRail();
     self.ai.rail_open = true;
     self.ai.tab = .changes;
     self.ai.focus = .rail;
@@ -888,6 +890,7 @@ fn updateCard(self: *App, p: *const model.Pending, status: ws.ToolStatus, text: 
     if (msg.role != .tool or msg.tool_name == null) return;
     if (!std.mem.eql(u8, msg.tool_name.?, p.kind.toolName())) return;
     self.ai.threads.setToolDecision(self.alloc, p.thread_index, p.card_index, status, text);
+    @import("ai.zig").saveHistory(self, p.thread_index, p.card_index);
 }
 
 fn recordDecision(self: *App, p: *const model.Pending, verdict: agent.Verdict) void {
@@ -985,11 +988,12 @@ fn replaceBufferText(self: *App, idx: usize, text: []const u8) !void {
     if (idx >= self.buffers.items.len) return;
     const buf = &self.buffers.items[idx];
     buf.history.beginGroup();
-    try buf.history.record(&buf.pt, 0, buf.pt.len(), text);
+    // Whole-document replacement: recordEditBuffer re-anchors the closed
+    // folds by header text instead of dropping them.
+    try self.recordEditBuffer(buf, 0, buf.pt.len(), text);
     buf.history.endGroup();
     buf.dirty = false;
     if (buf.disk) |*disk| disk.didWrite(text);
-    buf.folds.clearRetainingCapacity();
     self.clearSpanCache(buf);
     for (self.windows.items) |*window| {
         if (window.buf == idx) {
@@ -1012,6 +1016,9 @@ fn replaceBufferTextDirect(self: *App, idx: usize, text: []const u8, dirty: bool
     if (idx >= self.buffers.items.len) return;
     const buf = &self.buffers.items[idx];
     _ = try buf.pt.replace(0, buf.pt.len(), text);
+    // Direct replacement bypasses the history/fold wrapper; re-match the
+    // surviving closed folds by header text.
+    self.reanchorAfterDirectReplace(buf);
     for (buf.history.undo_stack.items) |*group| group.deinit(self.alloc);
     buf.history.undo_stack.clearRetainingCapacity();
     for (buf.history.redo_stack.items) |*group| group.deinit(self.alloc);
@@ -1477,7 +1484,8 @@ fn afterBufferHistory(self: *App, idx: usize, dirty: bool) void {
     if (idx >= self.buffers.items.len) return;
     const buf = &self.buffers.items[idx];
     buf.dirty = dirty;
-    buf.folds.clearRetainingCapacity();
+    // Folds are transformed by the caller's historyApply/replace wrapper;
+    // clearing them here would unfold on every agent-patch undo/redo.
     self.clearSpanCache(buf);
     for (self.windows.items) |*window| {
         if (window.buf == idx) {
@@ -1690,10 +1698,11 @@ fn patchHistoryStep(self: *App, direction: PatchHistoryDirection) bool {
             if (self.buffers.items[idx].disk) |*disk| disk.didWrite(set.targetDiskText(i));
             if (use_history[i]) {
                 const hist = &self.buffers.items[idx].history;
-                switch (direction) {
-                    .undo => _ = hist.undo(&self.buffers.items[idx].pt),
-                    .redo => _ = hist.redo(&self.buffers.items[idx].pt),
-                }
+                const kind: history_mod.UndoKind = switch (direction) {
+                    .undo => .undo,
+                    .redo => .redo,
+                };
+                _ = self.historyApply(&self.buffers.items[idx], kind);
                 afterBufferHistory(self, idx, direction == .undo and file.old_dirty);
                 file.revision = hist.revision;
             } else {
@@ -1929,8 +1938,7 @@ pub fn refreshAfterAcp(self: *App) usize {
             continue;
         };
         defer self.alloc.free(text);
-        const fingerprint = disk_file.hash(text);
-        if (disk.fingerprint) |old| if (std.mem.eql(u8, &old, &fingerprint)) continue;
+        if (disk.matchesBytes(text)) continue;
         if (bufferTextEquals(self, i, text)) {
             if (!buf.dirty) disk.didWrite(text);
             continue;

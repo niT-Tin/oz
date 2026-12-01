@@ -83,9 +83,21 @@ pub fn apply(
 ) void {
     var pos = @min(cursor.*, pt.len());
     const n = @max(count, 1);
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
-        pos = moveOnce(pt, motion, args, pos);
+    // t/T count from the MATCH of the previous step, not from its landing
+    // (landing + 1 would find the same target again). On a missing target
+    // vim leaves a bare motion at the original position.
+    if (motion == .till or motion == .till_back) {
+        const dir: i8 = if (motion == .till) 1 else -1;
+        cursor.* = tillTarget(pt, pos, args.ch, dir, n) orelse pos;
+        return;
+    }
+    // % may first seek a bracket from ordinary text. From its first match
+    // onward it alternates between the same two endpoints.
+    const steps = if (motion == .match_pair) 2 - n % 2 else n;
+    for (0..steps) |_| {
+        const next = moveOnce(pt, motion, args, pos);
+        if (next == pos) break; // deterministic step at a document/line boundary
+        pos = next;
     }
     cursor.* = pos;
 }
@@ -322,7 +334,7 @@ fn moveRight(pt: *const PieceTable, pos: u32) u32 {
 /// A shorter target line clamps to its last character (line start if empty).
 fn moveVert(pt: *const PieceTable, pos: u32, dir: i8) u32 {
     const line = pt.lineOf(pos);
-    if (dir > 0 and line + 1 >= pt.lineCount()) return pos;
+    if (dir > 0 and pt.clampLine(line + 1) == line) return pos;
     if (dir < 0 and line == 0) return pos;
     const target_line = if (dir > 0) line + 1 else line - 1;
     return toLineKeepCol(pt, pos, target_line);
@@ -338,7 +350,7 @@ pub fn toLineKeepCol(pt: *const PieceTable, pos: u32, target_line: u32) u32 {
     var col = @min(pos, pt.len()) - start;
     const line_len = pt.lineTextLen(line);
     if (col > line_len) col = line_len; // defensive clamp
-    const tl = @min(target_line, pt.lineCount() - 1);
+    const tl = pt.clampLine(target_line);
     const t_start = pt.lineStart(tl);
     const t_len = pt.lineTextLen(tl);
     var t_col = col;
@@ -378,7 +390,7 @@ fn insertRight(pt: *const PieceTable, pos: u32) u32 {
 /// j/k in Insert mode: one line down (dir > 0) / up (dir < 0).
 fn insertVert(pt: *const PieceTable, pos: u32, dir: i8) u32 {
     const line = pt.lineOf(pos);
-    if (dir > 0 and line + 1 >= pt.lineCount()) return pos;
+    if (dir > 0 and pt.clampLine(line + 1) == line) return pos;
     if (dir < 0 and line == 0) return pos;
     const target_line = if (dir > 0) line + 1 else line - 1;
     return insertToLineKeepCol(pt, pos, target_line);
@@ -389,7 +401,7 @@ fn insertVert(pt: *const PieceTable, pos: u32, dir: i8) u32 {
 /// character (and never on the '\r'/'\n' of a CRLF). Public so the App can
 /// keep a vim-style goal column across consecutive Up/Down moves.
 pub fn insertPosForLineCol(pt: *const PieceTable, target_line: u32, goal_col: u32) u32 {
-    const tl = @min(target_line, pt.lineCount() - 1);
+    const tl = pt.clampLine(target_line);
     const t_start = pt.lineStart(tl);
     const t_len = pt.lineTextLen(tl);
     const t_col = @min(goal_col, t_len);
@@ -728,13 +740,11 @@ fn pageMove(pt: *const PieceTable, pos: u32, lines: u32, dir: i8) u32 {
 
 // ------------------------------ find / till ---------------------------------
 
-/// f/F/t/T — search `ch` (a codepoint, so Chinese/emoji targets work) within
-/// the current line only (never across '\n'). dir: +1 searches forward from
-/// the next character, -1 backward from the previous character. till: land one
-/// character before the match (forward) / after it (backward). Not found (or
-/// no target char): stays put.
-fn findInLine(pt: *const PieceTable, pos: u32, ch: u21, dir: i8, till: bool) u32 {
-    if (ch == 0) return pos;
+/// The raw match position of the next `ch` in the current line (not the
+/// till landing): +1 scans after `pos`, -1 before it. Never crosses '\n'.
+/// null when the codepoint does not occur (or `ch` is NUL).
+fn findMatch(pt: *const PieceTable, pos: u32, ch: u21, dir: i8) ?u32 {
+    if (ch == 0) return null;
     const line = pt.lineOf(pos);
     const start = pt.lineStart(line);
     const end = start + pt.lineTextLen(line);
@@ -744,25 +754,59 @@ fn findInLine(pt: *const PieceTable, pos: u32, ch: u21, dir: i8, till: bool) u32
         while (p < end) {
             p = nextCharBoundary(&scan, p);
             if (p >= end) break;
-            if (decodeAt(&scan, p).cp == ch) {
-                if (!till) return p;
-                const t = prevCharBoundary(&scan, p);
-                return if (t < start) start else t;
-            }
+            if (decodeAt(&scan, p).cp == ch) return p;
         }
     } else {
         var p = pos;
         while (p > start) {
             const q = prevCharBoundary(&scan, p);
-            if (decodeAt(&scan, q).cp == ch) {
-                if (!till) return q;
-                const t = nextCharBoundary(&scan, q);
-                return @min(t, end);
-            }
+            if (decodeAt(&scan, q).cp == ch) return q;
             p = q;
         }
     }
+    return null;
+}
+
+/// Where a till motion lands for a match at `match`: one whole UTF-8
+/// character before it (forward t) / after it (backward T), clamped inside
+/// the match's line. Byte-1 would split a multibyte target.
+fn tillLanding(pt: *const PieceTable, match: u32, dir: i8) u32 {
+    const line = pt.lineOf(match);
+    const start = pt.lineStart(line);
+    const end = start + pt.lineTextLen(line);
+    var scan = DocScan.init(pt, dir < 0);
+    if (dir > 0) {
+        const t = prevCharBoundary(&scan, match);
+        return if (t < start) start else t;
+    }
+    const t = nextCharBoundary(&scan, match);
+    return @min(t, end);
+}
+
+/// Find the count-th occurrence on the current line. An operator requires
+/// all matches; the cursor position or a partial match cannot stand in for one.
+pub fn findTarget(pt: *const PieceTable, from: u32, ch: u21, dir: i8, count: u32) ?u32 {
+    var pos = @min(from, pt.len());
+    for (0..@max(count, 1)) |_| {
+        pos = findMatch(pt, pos, ch, dir) orelse return null;
+    }
     return pos;
+}
+
+/// t/T step from the previous match, then stop one character short of the last.
+pub fn tillTarget(pt: *const PieceTable, from: u32, ch: u21, dir: i8, count: u32) ?u32 {
+    const match = findTarget(pt, from, ch, dir, count) orelse return null;
+    return tillLanding(pt, match, dir);
+}
+
+/// f/F/t/T — search `ch` (a codepoint, so Chinese/emoji targets work) within
+/// the current line only (never across '\n'). dir: +1 searches forward from
+/// the next character, -1 backward from the previous character. till: land one
+/// character before the match (forward) / after it (backward). Not found (or
+/// no target char): stays put.
+fn findInLine(pt: *const PieceTable, pos: u32, ch: u21, dir: i8, till: bool) u32 {
+    const m = findMatch(pt, pos, ch, dir) orelse return pos;
+    return if (till) tillLanding(pt, m, dir) else m;
 }
 
 // ------------------------------ match pair (%) ------------------------------
@@ -1402,6 +1446,32 @@ test "find/till: direction, duplicates, line confinement, not-found" {
     try check(&pt, .find_back, .{ .ch = 'b' }, 5, 2, 1); // 4 -> 1
 }
 
+test "find/till: till counts the nth match and reports failure" {
+    // "aXbXcX": a0 X1 b2 X3 c4 X5. A t{ch} count lands one character
+    // before the count-th match; a missing match leaves a bare motion put.
+    var pt = try PieceTable.init(testing.allocator, "aXbXcX");
+    defer pt.deinit();
+    try check(&pt, .till, .{ .ch = 'X' }, 0, 1, 0); // 1st X at 1 -> a
+    try check(&pt, .till, .{ .ch = 'X' }, 0, 2, 2); // 2nd X at 3 -> b
+    try check(&pt, .till, .{ .ch = 'X' }, 0, 3, 4); // 3rd X at 5 -> c
+    try check(&pt, .till, .{ .ch = 'X' }, 0, 4, 0); // no 4th X: stay put
+    try check(&pt, .till, .{ .ch = 'z' }, 0, 1, 0); // target absent: stay put
+    try std.testing.expectEqual(@as(u32, 2), tillTarget(&pt, 0, 'X', 1, 2).?);
+    try std.testing.expectEqual(@as(?u32, null), tillTarget(&pt, 0, 'X', 1, 4));
+    try std.testing.expectEqual(@as(?u32, null), tillTarget(&pt, 0, 'z', 1, 1));
+
+    // Backward T counts the same way: "a,b,c," commas at 1,3,5. From 5,
+    // 2T, lands one character after the 2nd comma (at 2 = b); a 3rd comma
+    // does not exist before the cursor.
+    var commas = try PieceTable.init(testing.allocator, "a,b,c,");
+    defer commas.deinit();
+    try check(&commas, .till_back, .{ .ch = ',' }, 5, 1, 4);
+    try check(&commas, .till_back, .{ .ch = ',' }, 5, 2, 2);
+    try check(&commas, .till_back, .{ .ch = ',' }, 5, 3, 5); // only 2 before: stay
+    try std.testing.expectEqual(@as(?u32, 2), tillTarget(&commas, 5, ',', -1, 2));
+    try std.testing.expectEqual(@as(?u32, null), tillTarget(&commas, 5, ',', -1, 3));
+}
+
 test "match_pair %: pairs, nesting, non-bracket, unmatched" {
     // "(a[b]c){d}": (0 a1 [2 b3 ]4 c5 )6 {7 d8 }9.
     var pt = try PieceTable.init(testing.allocator, "(a[b]c){d}");
@@ -1462,6 +1532,24 @@ test "count: repeated motions clamp to the document edges" {
 
     // count 0 behaves like count 1.
     try check(&pt, .left, args, 5, 0, 4);
+}
+
+test "operator parsing: huge counted motions stop at a boundary or a bracket cycle" {
+    var pt = try PieceTable.init(testing.allocator, "pre ((x)) z");
+    defer pt.deinit();
+    try check(&pt, .word_next, .{}, 0, 999_999_999, 10);
+    try check(&pt, .word_prev, .{}, 10, 999_999_999, 0);
+    // Start before, on, and inside a pair. Compare with actual unaccelerated
+    // single steps to catch an off-by-one on the first forward bracket scan.
+    for ([_]u32{ 0, 4, 5, 6, 7, 8, 10 }) |start| {
+        var reference = start;
+        for (1..9) |n| {
+            reference = moveOnce(&pt, .match_pair, .{}, reference);
+            try check(&pt, .match_pair, .{}, start, @intCast(n), reference);
+        }
+    }
+    try check(&pt, .match_pair, .{}, 0, 999_999_999, 8);
+    try check(&pt, .match_pair, .{}, 0, 999_999_998, 4);
 }
 
 test "apply clamps an out-of-range cursor" {

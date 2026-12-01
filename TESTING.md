@@ -17,9 +17,10 @@ zig build e2e -Dtest-filter="navigator"
 zig build e2e -Dtest-filter="golden"
 ```
 
-Current counts after the 2026-11-15 editing-reliability fixes:
-**738 unit tests** and **316 e2e tests** in the default filters (the three
-opt-in real-ZLS tests skip unless `-Dreal-zls` is supplied). `tools/verify.sh` covers diff check,
+Current counts after the search, Zig-highlight, Agent workflow and picker permission fixes:
+**810 unit tests** and **416 e2e cases** (412 default passes and
+four opt-in real-ZLS cases that skip unless `-Dreal-zls` is supplied).
+`tools/verify.sh` covers diff check,
 all unit tests and all e2e tests (including Agent-focus, `terminal:` and
 multi-file `approval:`). `tools/verify.sh`
 writes `.verify/unit.log`, `.verify/e2e.log`, and
@@ -31,6 +32,14 @@ fails. `.verify/` is git-ignored.
 CI (`.github/workflows/ci.yml`) runs the same script on pull requests and on
 pushes to `master`, uploads `.verify/` even on failure, and is authoritative.
 `release.yml` remains tag-only and is not involved.
+
+`picker permissions:` regressions use real mode-000/read-denied directories
+and first assert that opening them fails with `AccessDenied`. Dashboard `f`
+must still find and edit readable siblings at 40/120 columns, while a denied
+root reports an in-app error and can be retried after restoring permissions.
+Changing roots after a failed scan cannot mix cached relative paths. The
+enumerator also checks every allocation failure for cleanup, retaining
+hidden/build-directory filters and avoiding symlink traversal.
 
 Zig test steps use `has_side_effects = true`, so `zig build test` and
 `zig build e2e` always execute the freshly built test binary instead of
@@ -197,9 +206,9 @@ at 120x30 dock and 80x24 drawer plus the scenario matrix and Agent-focus test:
 
 - the rail header band (`AGENTS  1`), quiet band transitions, space-separated
   workbox tabs and the active tab's `>` marker + `bg_sel`/accent style;
-- the Navigator's branded border, real `workspace / branch`, Nerd Font
-  Files/Notes/Agents icons, active underline, and the full 30-cell or compact
-  7-cell geometry; Agent-focus uses that compact rail at 120 columns;
+- the Navigator's one-row Files/Notes/Agents strip, real counts, active
+  underline, open left edge and shared right divider; workspace/branch are
+  checked in the status row. Agent-focus uses the compact icon rail;
 - the one-cell blank rail gutter in dock and drawer modes, and the single-row
   status band with workspace/mode/cursor/path and right-aligned AI status;
 - the theme matrix (`ui chrome: theme matrix ...`): three real starts with a
@@ -218,16 +227,14 @@ not embed a different PID or temporary path.
 The current strip is covered by the `ui buffer strip:` tests at 120x30,
 100x30 and 80x24 plus one split test:
 
-- row 0 is the label row and row 1 is the editor context row (real path,
-  cursor and `<leader>i` hint); the first content line is row 2 (single
-  window) or row 3 (two stacked label layers);
-- five real files prove the 20–26 cell tab width, `×` close cell,
-  middle-ellipsis, and that `gT` moves the editor-surface active body and its
-  text underline without depending on a full-width accent rule;
-- hint mode reads labels from the drawn frame and activates the close label
-  through the existing `closeBufferAt` path;
-- the split test asserts two label rows, one shared context row, active
-  emphasis on the focused pane, content below all three rows, and no overflow.
+- each pane owns a single local label row; source starts at row 1 in a
+  single window, and stacked splits draw labels immediately above each body;
+- five real files prove the 14–26 cell tab width, one-cell outer padding,
+  `×` close cell, middle ellipsis, and visible active marker;
+- hint mode reads labels from the drawn frame and activates close through
+  the existing dirty-buffer guard. Clean process exit is asserted;
+- split tests retain independent buffers and viewports, non-overlapping
+  separator cells, and header clicks that first focus the owning pane.
 
 Motion is covered by pure unit tests (`src/app/animation.zig`) and two pty
 tests:
@@ -837,6 +844,13 @@ Pure L1 groups behind those paths: `insert motion:`, `completion ranking:`,
 `visual gc:`, `comment:`, `undoResult:`, `inlay transform:`,
 `wordStartBefore`/`bigWordStartBefore`.
 
+Completion documentation performance (`zig build e2e -Dtest-filter='editing performance:'`):
+the `completion_bulk_docs` mock returns a Markdown item with a 160-line fenced
+code block. Fenced code and signature rows are highlighted once per block, not
+once per wrapped line; the PTY test requires the menu/docs to appear within 5 s
+(the old per-line highlighter path took ~15 s in a Debug build) and checks the
+documentation pane is scrollable.
+
 Diagnostic range underlines use the server's UTF-16, end-exclusive ranges:
 errors/warnings are colored curls, information dotted and hints dashed. The
 `diagnostic_underlines` fixture covers CJK/astral offsets, a combining-mark-only
@@ -847,3 +861,248 @@ parameter name is marked, fixes remove its underline and inserted lines move
 the range. `gl` still opens full details; its key hint is omitted from the
 default inline message. The PTY observer records SGR 4 subparameters and SGR 58
 colors separately, including resets and sequences split across reads.
+
+### Terminal / editor virtual-text layering (#42)
+
+`terminal blame layering` drives real Git repositories and real PTYs. Its
+cached-data matrix covers floating, bottom and right terminal layouts at
+80 and 40 columns, focused and unfocused terminals, the exposed part of a
+blame label outside the terminal, and restoration after hiding the terminal.
+Assertions inspect terminal cells and border glyphs, including blame colors;
+a missing full author string alone is not accepted as proof of occlusion.
+
+The late-result case intercepts the real `git blame` command with a temporary
+wrapper. A started barrier proves the request is blocked; the terminal is
+opened and CursorHold expires before the test releases Git. A completed
+barrier plus the newly visible author prefix outside the float proves that
+the response was actually consumed. The test then checks hide/reopen and a
+resize from 80 to 40 columns. Failure cleanup releases the wrapper as well.
+
+A wrapped diagnostic line also intersects the terminal's top border. Inline
+diagnostics remain below the visible terminal after a click outside it returns focus to the
+editor, while an explicitly opened `gl` float retains its modal layer above
+the terminal. Existing split/Agent blame clipping and diagnostic tests remain
+unchanged. No golden frames are regenerated for this fix.
+
+### Split rectangles and explicit Ex file destinations (#44, #45)
+
+The `split geometry` unit property checks that both panes and their optional
+separator partition the full extent, including 0/1/2-cell and maximum extents.
+`parse: split file arguments` checks aliases, empty arguments, whitespace and
+Unicode paths; file-argument completion shares the same command vocabulary.
+
+The ten `split file state` PTY cases cover file-tree opens with two/three-digit
+relative numbers, focus changes, horizontal/nested first rows, `:sp file`,
+`:vs file`, focused-pane `:e`, new files saved only on `:w`, dirty source text,
+Tab completion without rewriting the command, bad-path rollback, dangling
+symlink preservation, an external file appearing before save, shared unnamed
+scratch buffers, and nested panes reusing a document without stealing focus.
+Gutter assertions inspect rendered cells and derive pane boundaries from the
+actual separator, rather than assuming source/gutter widths. Temporary roots
+include a monotonic timestamp so a crashed earlier PTY run cannot collide with
+another PID namespace reusing the same process id.
+
+The old Ex-routing test is intentionally updated: `:e` now follows the focused
+pane instead of always choosing the first leaf. It still checks both pane
+contents, tab ownership, close behavior and absence of duplicate tabs. Its
+fixture is wider so active/hidden labels fit after the divider gets its own
+cell; separate 80-column cases exercise the smaller panes. Buffer-move and LSP
+focus tests explicitly select the left pane before `:e` so their original
+retargeting/move assertions remain intact. The horizontal test now requires
+`topline` on the lower pane's first row (the old expectation accepted the
+separator hiding it). The mouse test measures the right-hand source from the
+rendered cells rather than assuming half-screen plus a fixed gutter offset.
+The tiny-pane click regression explicitly focuses the leftmost pane before
+opening its other document, and checks its one-cell panes after reserving
+the divider cells; its saved-file and mouse-focus assertions remain intact.
+Zero-width leaves are excluded from tab layers so repeated one-cell splits
+cannot add phantom header rows and shift every pane's content.
+Directional navigation skips invisible leaves, preventing a zero-distance
+focus loop between zero-width siblings; the tiny-pane test traverses back
+to the visible left pane before checking the one-cell mouse target.
+The invisible-editor/AI-cursor regression now reaches its zero-width focused
+pane by shrinking a one-cell pane, preserving the original cursor hide/show
+assertions without depending on that fixed navigation loop.
+No golden frames or verifier rules are changed.
+
+
+## Horizontal layout and Ex path completion (2026-11-16)
+
+The approved v3 horizontal layout removes the global path/Ask-agent row and
+stacked global Tab layers. `layoutWindows` partitions each pane into its
+local header and body, retaining a source row even at tiny sizes. Tests
+update physical cell expectations for the reclaimed row, without dropping
+editing, saved-byte, viewport, selection, inlay, delayed-response or mouse
+assertions. Position assertions now check both numbers in the same status
+frame; an adversarial oracle regression rejects col 1 matching col 10 and
+line 1 matching line 11.
+
+`horizontal layout:` covers vertical/horizontal local headers, alignment of
+the first filename with source, selecting a tab in an unfocused pane before
+editing, mutually exclusive Navigator/Agent surfaces, stable workbox tabs
+on mouse focus, retained drafts and repeated Agent-focus transitions. A
+workspace-switch regression checks each workspace's suspended navigator
+intent while the Agent itself remains global. `split geometry:` sweeps zero,
+one-row and normal panes; `ai workspace: collapsed thread browser` checks
+that reclaimed browser rows enlarge the body without moving the composer.
+
+`command paths:` covers full aliases versus incomplete commands, repeated
+Tab cycling, preserved typed arguments, relative/absolute/home directory
+completion, spaces and Unicode, descending into a unique directory, edits
+invalidating old candidates, no-match input preservation, and real Ex
+execution retaining the sibling pane. Prefix/home tests use the testing
+allocator. Direct split/open safety regressions remain in `split file state:`.
+
+The scenario matrix now asserts that opening Agent suspends the Navigator,
+rather than requiring both auxiliary columns. Navigator checks replace the
+removed closed rectangle with its continuous shared divider and actual
+content. Explicit Ctrl-w a / prompt Tab reveals threads; ordinary workbox
+clicks keep the same tab row. Terminal tests verify their larger real PTY
+size after global header removal and wait for an actual editor-focus frame
+before issuing editor commands outside the float.
+
+Five representative goldens are deliberately regenerated and reviewed for
+local headers, source row gain, single status metadata and collapsed coding
+rail. The verifier, fixtures, ANSI parser, pass/fail interpretation and
+protected-path policy retain their existing behavior. Local audit documents,
+raw red/green logs and preview captures remain ignored. Pending README,
+guide and screenshot work is excluded from the change and SHA-256 checked.
+
+## Dashboard background and blame opacity
+
+`zig build e2e -Dtest-filter="opaque background:"` exercises the actual PTY
+output at 80 and 120 columns in Kanagawa Wave, Catppuccin Mocha and Flexoki
+Light. The Dashboard case checks every body cell's RGB background, including
+logo/menu glyphs, file icons, CJK paths, blank cells and old/new selection
+rows after j/k; it also checks the selected filename foreground and an empty
+recent list. SGR default background is recorded separately from these
+nonblack theme colors, so a preceding base fill cannot hide a later Segment
+overwriting its cell style with a transparent terminal default.
+
+The blame control case uses a real committed Git fixture with CJK, a tab and
+a wrapped line. It checks the themed cursor-line background across the ghost
+and trailing space, its removal from the old row after movement, and its
+background in a newly focused vertical split. Blame already sets an explicit
+background; this fix changes Dashboard styles only. No golden is updated and
+no existing assertion or verifier rule is weakened.
+
+## Incremental search and Zig highlight stability
+
+`zig build e2e -Dtest-filter="search workflow:"` runs nine real PTY cases:
+internal charwise/linewise yanks via Ctrl-r quote, native clipboard via Ctrl-v
+and Ctrl-r plus, bracketed/OSC52 paste into search and Ex paths, multiline
+paste as data, live match/current colors, Enter without a second jump,
+Esc/Ctrl-c rollback of cursor/viewport/old query, UTF-8 Backspace, history,
+long wide-character input clipping, n/N direction and wrap, empty Enter,
+no/single matches, edit/undo invalidation, separate split buffers, and more
+than 128 matches on one wrapped line. Source-slice identity avoids treating
+virtual inlay labels as matches, and Tab/CJK cases check actual painted
+coordinates after expansion. Saved-byte assertions detect pasted
+commands leaking into the document. The native clipboard case waits for an
+actual command-mode frame and verifies yy's clipboard write before simulating
+an external copy; a slash in `line 1/4` is not an input-ready signal.
+
+The pure `search index:` tests compare a streaming piece-table matcher with
+an independent contiguous-byte oracle across fragmented pieces, every cursor
+position, Unicode, long patterns, non-overlap and cache invalidation. The
+`search keys:` and `statusline:` tests pin immediate Space-h (no dangling
+prefix), migrated Space-gs/gr/gp actions and count priority/non-overlap.
+Existing real-Git stage/reset assertions now use the approved migrated keys.
+
+`highlight stability:` tests replay the user's incomplete ArrayList slice
+arguments in full and incremental parses and in a real editor. Unedited
+functions, parameters, calls and braces retain their colors through `[]`,
+`[]u8` and completion of the declaration. Error fallback fills gaps under
+specific captures; lexical function context repairs Zig parameter/label
+mis-recovery. Query `#set!` metadata no longer filters out full string spans.
+Zig rainbow colors use compiler-tokenized delimiter nesting (retaining the
+existing top-level palette phase), cached per edit; strings and comments do
+not contribute delimiters. Injected fence languages keep their included-range
+parser behavior. Existing assertions and verifier rules are retained; no
+golden is silently regenerated. Local audit/video frames and logs remain
+ignored, and build output is not installed into `~/.local/bin`.
+
+
+## Per-thread Agent workflows
+
+`zig build e2e -Dtest-filter="agent workflow:"` exercises Ctrl-w focus/draft
+preservation and floating-terminal border + pointer ownership at 80/120 columns;
+independent native model request bodies and persistent ACP sessions; backend
+replacement refusing busy threads and replacing only the idle owner; automatic
+read-only approval, manual write/edit refusal, explained ACP decisions, and
+independent approval/trust per thread. The policy unit group is
+`zig build test -Dtest-filter="auto policy:"`.
+
+Parallel ACP and terminal cases use filesystem barriers, not guessed response
+latencies: both workers reach a ready marker; B completes before A is released.
+Assertions cover transcript separation, unchanged active thread, independent
+pending terminal slots, real disk side effects and owner-only cancellation.
+The native SSE parallel test atomically replaces its fixture inode so A keeps
+reading its original stream while B opens its own. Existing explicit-cancel,
+timeout, output-bound, file-review and golden tests remain enabled. All test
+harnesses run locally without authenticated provider calls.
+
+Agent workflow golden review: the terminal tool schema now describes host
+approval and opt-in read-only auto mode. Four AI golden frames intentionally
+update only their estimated-context token count (1095/1096→1107); geometry, colors
+and assertions remain unchanged. Active native file review retains the settled
+transport's idle signal; inactive threads show approval status, and review
+counts cover both.
+
+
+## Historical issue re-audit (2026-11-18)
+
+The audit maps all 33 historical issues to production code and executable
+regressions, including closed issues. #1 is a split tracker; #10 is the still
+unadopted focus-frame design demo in draft PR #27 and is not counted as a
+verified production fix. The other 31 historical functional issues are
+covered by the normal full suite and the additional `history audit:` cases.
+Local per-issue review notes and raw logs remain ignored.
+
+Two failures were demonstrated before their fixes:
+
+- #17's original single-line whitespace case worked, but multiline `di(`/
+  `ci(`/`yi(` joined delimiter lines. Operator planning now preserves the
+  delimiter newline/indentation, the correct register type, CRLF and one
+  undo group. The mathematical text-object range used by selection/surround
+  retains its existing contract. Regression checks include paste, cursor
+  landing, undo/redo, nested and empty blocks.
+- #59: Normal `r` truncated a Unicode key to its first byte, refused a
+  multibyte source character and could count across a newline. The complete
+  same-line grapheme span is now preflighted before one transaction. Missing
+  characters abort the entire command; typed graphemes, LSP/inlay offsets,
+  undo/redo and the last replacement's cursor remain consistent.
+
+Run `zig build e2e -Dtest-filter="history audit:"` for five PTY groups:
+independent text expectations, interrupted input captures, per-window dirty
+buffer reuse, quoted/hidden path completion, and real source edits with inlay
+hints at 40/120 columns. The tests check saved bytes rather than deriving a
+cursor oracle from ANSI drawing commands. Existing assertions/goldens and
+`tools/verify.sh` are unchanged.
+
+`test/fixtures/history_text_cases.json` contains 43 independent expectations
+for #13/#17/#59. Optionally run `python .scripts/check-history-oracle.py` with
+nvim installed: it starts nvim with `-u NONE -i NONE`, preserves EOF policy
+with `nofixeol`, and checks every fixture without writing new expectations.
+Oz's configured Ctrl-c insert exit is mapped to Esc for these text-only
+comparisons. Auto-pairing and other project-specific UI behavior use explicit
+product assertions instead of assuming nvim without plugins has those features.
+The normal suite does not require nvim. Real-ZLS tests remain opt-in and
+explicitly skip when no ZLS binary is supplied.
+
+
+### Proposed autonomous trial runner
+
+The committed replay data and independent oracle are the initial reusable
+parts; an LLM planner/continuous runner is not implemented by this PR.
+A practical next step is a bounded task runner: isolated project/HOME,
+fixture LSP/clipboard/Agent/terminal backends, and explicit key/paste/resize/
+wait/capture operations. Feed new editor states back into task selection.
+Use saved bytes, undo round-trips, pane ownership, terminal cell geometry,
+and independent reference expectations as objective checks. Use model visual
+judgment to produce labeled usability candidates for human review. Require
+fresh-process reproduction and shrink failing traces before proposing an
+issue or regression; race reports should use barriers and repeated trials.
+PR runs can replay stable seeds; longer exploration should be opt-in and
+bounded by elapsed time/actions/model budget. Report reproducible findings,
+unique state coverage and regressions produced, rather than raw keystrokes.

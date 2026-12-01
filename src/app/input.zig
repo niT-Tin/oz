@@ -16,7 +16,21 @@ const isWordByte = App.isWordByte;
 
 // ---- input ----
 
+/// Chords follow the text actually typed. Kitty may report raw 'k' with
+/// shifted/CapsLock text "K"; keybinding matching also ignores lock flags.
+/// Read text only for the current event, never from a saved borrowed Key.
+pub fn isInsertChordChar(key: vaxis.Key, ch: u8) bool {
+    const text = key.text orelse return false;
+    return text.len == 1 and text[0] == ch and
+        !key.mods.ctrl and !key.mods.alt and !key.mods.super and
+        !key.mods.hyper and !key.mods.meta;
+}
+
 pub fn handleKey(self: *App, key: vaxis.Key) !void {
+    // Modal UI routes below may consume keys before Insert dispatch. They
+    // also interrupt the chord, even when focus later returns to the editor.
+    if (!isInsertChordChar(key, 'k')) self.prev_insert_key = null;
+    if (key.codepoint != 'g') self.filetree_pending_g = false;
     // Observe the completion context BEFORE dispatch. Any key that changes
     // it (movement, Esc/re-enter, typing) bumps the epoch so a response
     // requested for the old state is rejected even if the cursor later
@@ -36,10 +50,12 @@ pub fn handleKey(self: *App, key: vaxis.Key) !void {
             self.invalidatePassiveHints();
         }
     }
+    if (self.review.open) return @import("git_review.zig").keyPress(self, key);
     try handleKeyInner(self, key);
 }
 
 fn handleKeyInner(self: *App, key: vaxis.Key) !void {
+    if (self.cell_edit != null) return @import("table_cell_ui.zig").key(self, key);
     // Keyboard hints (M2.6a): while the overlay is active it owns every key
     // — label characters, Backspace and Esc. Routed before terminal/macro/
     // AI/picker/editor handling so label chars can never leak into a
@@ -69,6 +85,16 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             }
         }
     }
+
+    // Entering ACP review is deliberate, even with an empty composer or
+    // while editing. Higher modal surfaces keep ownership of their keys.
+    if (key.codepoint == vaxis.Key.f6 and key.mods.eql(.{}) and
+        !self.picker_active and !self.em_active and self.state.mode != .command and self.aiFocusApproval()) return;
+
+    // Stop a granted ACP turn even after returning to the editor. The
+    // editor still processes its own Ctrl+c (e.g. leaving Insert mode).
+    if (self.ai.focus == .editor and key.codepoint == 'c' and key.mods.ctrl and
+        !key.mods.alt and !key.mods.super and self.aiTurnGrantActive()) self.aiCancel();
 
     // AI workspace: while the rail or its prompt owns the keyboard, every
     // key belongs to the AI surface. Placed before the macro recorder so AI
@@ -130,7 +156,7 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
     if (self.nav_list_active) {
         if (self.navListKey(key)) return;
     }
-    // Hunk preview float (<leader>hp): Esc/Enter/q close, j/k scroll
+    // Hunk preview float (<leader>gp): Esc/Enter/q close, j/k scroll
     if (self.git_preview != null) {
         if (self.gitPreviewKey(key)) return;
     }
@@ -170,7 +196,10 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
                     self.navigateWindow(.left);
                     if (self.current_win == before) self.navigatorEnter();
                 } else if (!self.filetree_active) {
+                    const before = self.current_win;
                     self.navigateWindow(.left);
+                    if (before == self.current_win)
+                        try self.setMsg(try self.alloc.dupe(u8, "Space e opens Navigator"));
                 }
                 // from the navigator (tree open, focus == .navigator) there is
                 // nothing further left
@@ -180,7 +209,9 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
                     self.navigator_peek = false;
                     self.focus = .buffer;
                 } else {
+                    const before = self.current_win;
                     self.navigateWindow(.right);
+                    if (before == self.current_win and self.ai.rail_open) try self.aiFocusPrompt();
                 }
             },
             'j' => {
@@ -204,6 +235,11 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             // the wider Agent-focus layout without replacing either binding.
             'a' => try self.focusAiRail(),
             'A' => try self.toggleAiFocus(),
+            'w' => if (self.ai.rail_open) {
+                try self.aiFocusPrompt();
+            } else if (self.windows.items.len > 1) {
+                self.switchWindowTo((self.current_win + 1) % self.windows.items.len);
+            },
             '<' => self.resizeAiRail(-4),
             '>' => self.resizeAiRail(4),
             '=' => self.resizeAiRail(null),
@@ -249,9 +285,9 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             !key.mods.ctrl and !key.mods.alt and !key.mods.super and
             key.codepoint != vaxis.Key.escape)
         {
-            const ch = key.text.?[0];
+            const text = key.text.?;
             self.pending_replace = null;
-            try self.replaceCharsAtCursor(ch, pr.count);
+            try self.replaceCharsAtCursor(text, pr.count);
             return;
         }
         // Esc / anything else cancels the pending replace
@@ -278,7 +314,7 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             while (i > 0) {
                 i -= 1;
                 const pos = self.mc.cursors.items[i];
-                try self.cur().history.record(&self.cur().pt, pos, wlen, "");
+                try self.recordEdit(pos, wlen, "");
             }
             self.cur().history.endGroup();
             // LSP sync (same rule as every other edit): the server's
@@ -323,6 +359,10 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
         return;
     }
 
+    if (self.state.mode == .normal and key.codepoint == 'i' and key.mods.eql(.{}) and
+        editor.Mode.idle(&self.state) and try @import("table_cell_ui.zig").start(self))
+        return;
+
     // Insert mode: characters insert directly; jk exits (removing the
     // just-typed 'j'), backspace and Ctrl-w delete before the cursor.
     if (self.state.mode == .insert) {
@@ -338,6 +378,11 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             try self.handleMcInsertKey(key);
             return;
         }
+        // Only consecutive text keys form the jk chord. A cursor move,
+        // deletion, completion command, etc. must not leave an old j armed:
+        // otherwise k can erase an unrelated existing j at the new cursor.
+        const prev_insert_key = self.prev_insert_key;
+        self.prev_insert_key = null;
         // ---- insert-mode completion (Ctrl+n and auto-suggest) ----
         // Esc always leaves insert, closing an open menu as part of the
         // same keypress (vim/blink default: Esc is the insert-exit key, not
@@ -402,7 +447,7 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             // Esc exit and text entry behave as usual.
             const is_comp_input = key.text != null and key.text.?.len > 0 and
                 !key.mods.ctrl and !key.mods.alt and !key.mods.super and
-                (isWordByte(key.text.?[0]) or self.isCompletionTriggerText(key.text.?));
+                (isWordByte(key.text.?[0]) or self.isCompletionTriggerText(key.text.?) or self.completion_path or key.text.?[0] == '/' or key.text.?[0] == '~');
             if (!is_comp_input) self.closeCompletion();
         }
         // Arrow keys move the cursor without leaving insert mode (up/down
@@ -410,8 +455,7 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
         // Insert-mode arrows are insertion-point moves: right reaches the
         // line-text END insertion point and up/down land on a short line's
         // text end, unlike Normal `apply` which clamps to the last character
-        // (the "abcd, Left, Right, X -> abcXd" bug). prev_insert_key is left
-        // untouched so a jk exit still works after arrow movement.
+        // (the "abcd, Left, Right, X -> abcXd" bug).
         if (key.codepoint == vaxis.Key.left or key.codepoint == vaxis.Key.right or
             key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down)
         {
@@ -453,16 +497,14 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             return;
         }
         // jk → drop the 'j' we just inserted, then exit (no chars left)
-        if (self.prev_insert_key) |p| {
-            if (p.codepoint == 'j' and key.codepoint == 'k' and
-                !key.mods.ctrl and !key.mods.alt and !key.mods.super)
-            {
+        if (prev_insert_key) |p| {
+            if (p.codepoint == 'j' and isInsertChordChar(key, 'k')) {
                 if (self.curCursor().* > 0 and self.cur().pt.byteAt(self.curCursor().* - 1) == 'j') {
                     const pos = self.curCursor().* - 1;
                     // LSP range in the PRE-EDIT document: [pos, pos+1).
                     const start_pos = self.lspPositionAt(&self.cur().pt, pos);
                     const end_pos = self.lspPositionAt(&self.cur().pt, pos + 1);
-                    try self.cur().history.record(&self.cur().pt, pos, 1, "");
+                    try self.recordEdit(pos, 1, "");
                     self.curCursor().* = pos;
                     // The 'j' was shift-adjusted INTO the hints when it
                     // was inserted (adjustInlayHintsInsert +1); removing
@@ -520,13 +562,11 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
         // misalignment bug). vim default without expandtab is a tab, but
         // spaces are predictable here (M1).
         if (key.codepoint == vaxis.Key.tab) {
-            self.prev_insert_key = key;
             try self.insertText("    ");
             return;
         }
         // Alt+b / Alt+f: emacs word motion. Pure cursor movement — no
-        // text change, and prev_insert_key stays untouched (the jk exit
-        // and backspace paths must not see these). vaxis parses ESC+b/f
+        // text change. vaxis parses ESC+b/f
         // as codepoint 'b'/'f' with mods.alt.
         if (key.mods.alt and !key.mods.ctrl and !key.mods.super) {
             if (key.codepoint == 'b') {
@@ -540,13 +580,15 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
                 return;
             }
         }
-        self.prev_insert_key = key;
         if (key.text) |text| {
             // auto-pairs: openers/quotes close themselves (cursor lands
             // between), closers skip over an identical closer. The
             // signature-help / auto-suggest triggers below still apply.
             const paired = try self.autoPairInsert(text);
             if (!paired) try self.insertText(text);
+            // Store only a static sentinel after successful insertion;
+            // key.text belongs to this input event and must not be retained.
+            if (isInsertChordChar(key, 'j')) self.prev_insert_key = .{ .codepoint = 'j' };
             // Signature help: typing '(' asks the language server for
             // the callee's signature and shows it in the floating window
             // (LSP signatureHelp; the response arrives via the wake
@@ -561,8 +603,8 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             // jk is the insert-exit shortcut, and asking the server on
             // the 'j' alone makes the menu flash between 'j' and 'k'.
             if (!key.mods.ctrl and !key.mods.alt and !key.mods.super and
-                key.codepoint != 'j' and
-                (isWordByte(text[0]) or self.isCompletionTriggerText(text)))
+                (key.codepoint != 'j' or self.completion_path) and
+                (isWordByte(text[0]) or self.isCompletionTriggerText(text) or self.completion_path or text[0] == '/' or text[0] == '~'))
             {
                 try self.maybeAutoComplete(text);
             }
@@ -571,6 +613,13 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
         return;
     }
 
+    // Explicit K documentation owns page scrolling while it is visible.
+    // Signature hints and ordinary editor scrolling keep their usual keys.
+    if (key.mods.ctrl and !key.mods.alt and !key.mods.super and
+        (key.codepoint == 'f' or key.codepoint == 'b'))
+    {
+        if (self.scrollHover(if (key.codepoint == 'f') 1 else -1)) return;
+    }
     const keymap: editor.KeyEvent.KeyMap = switch (self.state.mode) {
         .normal => editor.Keymaps.normal,
         .insert => editor.Keymaps.insert,
@@ -592,8 +641,8 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
                 // lines instead of document lines (foldNext/foldPrev
                 // skip hidden bodies).
                 const buf = self.cur();
-                const line_count = buf.pt.lineCount();
                 var line = buf.pt.lineOf(new_cursor);
+                const line_count = if (buf.folds.items.len == 0) buf.pt.clampLine(line +| m.count) + 1 else buf.pt.lineCount();
                 var i: u32 = 0;
                 while (i < m.count) : (i += 1) {
                     if (m.motion == .down) {
@@ -618,7 +667,14 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             }
             self.curCursor().* = new_cursor;
         },
-        .op_motion => |m| try self.execOpMotion(m),
+        .op_motion => |m| {
+            const revision = self.cur().history.revision;
+            try self.execOpMotion(m);
+            // A failed motion leaves the previous edit available for '.'.
+            // Changing an empty range can still start an insertion.
+            if (self.cur().history.revision != revision or (m.op == .change and self.in_insert))
+                self.state.rememberOperator(m);
+        },
         .surround => |s| try self.execSurround(s),
         .align_lines => |a| try self.execAlign(a),
         .macro => |m| try self.execMacro(m),
@@ -629,6 +685,8 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             self.cmd_complete_idx = 0;
             self.clearCmdCompleteNames();
             self.cmdline_kind = .ex;
+            self.cmd_register_pending = false;
+            self.search_origin = null;
             try self.setMsg(try self.alloc.dupe(u8, ""));
             // From visual mode vim auto-types :'<,'>; :s then applies to
             // the selection (the anchor survives until Enter).
@@ -644,6 +702,7 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
             self.cmd_complete_idx = 0;
             self.clearCmdCompleteNames();
             self.cmdline_kind = if (dir == .forward) .search_fwd else .search_bwd;
+            self.beginSearch();
             try self.setMsg(try self.alloc.dupe(u8, ""));
         },
         .to_normal => {
@@ -661,6 +720,10 @@ fn handleKeyInner(self: *App, key: vaxis.Key) !void {
 }
 
 pub fn exitInsert(self: *App) void {
+    // Insert stores a gap between characters; Normal stores the preceding
+    // character. Do this ONCE after jk removes its temporary j, just as for
+    // Esc/Ctrl-c. Motion.left respects UTF-8 boundaries and never crosses BOL.
+    editor.Motion.apply(&self.cur().pt, .left, .{}, self.curCursor(), 1);
     self.insert_session +%= 1;
     self.insert_goal_col = null;
     self.invalidatePassiveHints();

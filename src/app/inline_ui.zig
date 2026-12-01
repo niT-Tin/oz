@@ -357,6 +357,7 @@ fn completeInline(self: *App) !void {
     self.focus = .buffer;
     // Show the review surface: open the rail if needed, Changes tab, badge 1.
     self.ensureAi() catch {};
+    self.prepareAiRail();
     self.ai.rail_open = true;
     self.ai.tab = .changes;
     self.ai.focus = .rail;
@@ -392,7 +393,7 @@ pub fn drainInline(self: *App) !bool {
             },
             // Inline has no harness of its own yet; transport phases and usage
             // do not alter the replacement text. Tool calls are not advertised.
-            .phase, .usage, .tool_calls => {},
+            .phase, .usage, .tool_calls, .acp_tool, .acp_session => {},
         }
     }
     if (s.request_active and s.status == .streaming and !c.isRunning() and !c.hasEvents()) {

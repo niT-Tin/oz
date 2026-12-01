@@ -21,6 +21,8 @@ const git = @import("git.zig");
 const term = @import("term.zig");
 
 const autil = @import("app/util.zig");
+const app_view = @import("app/view_state.zig");
+const split_layout = @import("app/split_layout.zig");
 const git_job = @import("app/git_job.zig");
 const app_ai = @import("app/ai.zig");
 const app_hints = @import("app/hints.zig");
@@ -194,9 +196,13 @@ pub const App = struct {
     pub const Buffer = struct {
         pt: buffer.PieceTable,
         history: buffer.History,
+        search_index: @import("editor/search.zig").Index = .{},
         path: ?[]u8 = null,
         disk: ?@import("buffer/file.zig").Baseline = null,
         dirty: bool = false,
+        /// A non-empty pane has drawn this document at least once. The first
+        /// resize can arrive after git or another wake requests a zero-size frame.
+        line_index_frame_seen: bool = false,
         /// tree-sitter highlighter for THIS buffer (independent of any
         /// window) — lazily built on the first render of a window showing it,
         /// so every split window gets real highlighting for its own buffer.
@@ -229,10 +235,14 @@ pub const App = struct {
         /// start line. Kept PER BUFFER, not per window: two splits showing
         /// the same buffer share the fold state, so za in one split is
         /// visible in the other (folds are a property of the document view
-        /// of the buffer, like the dirty flag). Any edit clears the set
-        /// (markDirty) — line numbers drift after edits, and re-folding is
-        /// cheap; vim-style fold carryover across edits is out of scope.
-        folds: std.ArrayList(editor.fold.Range) = .empty,
+        /// of the buffer, like the dirty flag). Each entry carries an
+        /// explicit anchor + header signature; edits transform the set
+        /// (app/fold_edit.zig) instead of dropping it.
+        folds: std.ArrayList(editor.fold.Closed) = .empty,
+        /// Saved cursor/viewport per window that has shown this buffer (see
+        /// app/view_state.zig). Owned here so it travels with the buffer
+        /// across closes/workspace swaps and is freed with the document.
+        views: app_view.Store = .{},
         /// Cached syntax spans for this buffer's last-rendered visible byte
         /// range (owned; see SpanRangeCache). null until the first render.
         span_cache: ?SpanRangeCache = null,
@@ -254,6 +264,9 @@ pub const App = struct {
 
     /// One split window: which buffer it shows plus its own cursor/viewport.
     pub const Window = struct {
+        /// Stable identity for per-(window, buffer) saved views. List
+        /// indices shift on close, so they must never be used as keys.
+        id: u64 = 0,
         buf: usize = 0,
         cursor: u32 = 0,
         view_top: u32 = 0,
@@ -341,6 +354,10 @@ pub const App = struct {
     /// OZ_NO_ITALIC=1 keeps the palette but strips italic glyphs (fonts or
     /// terminals without a real italic variant still get a usable editor).
     italics_enabled: bool = true,
+    /// Scope-range emphasis (issue #14): the restrained horizontal underline
+    /// on the active block's header line. Default on; `OZ_NO_SCOPE_UNDERLINE=1`
+    /// opts out without touching the guide-column scope highlight.
+    scope_underline: bool = true,
     /// Issue #10 DEMO seam: `OZ_DEMO_FOCUS_FRAME=1` draws one outer focus
     /// frame around the buffer strip and every editor pane. Default off and
     /// not adopted — this is evidence for the design decision, not a UI
@@ -362,8 +379,13 @@ pub const App = struct {
     windows: std.ArrayList(Window) = .empty,
     win_root: ?*WinNode = null,
     current_win: usize = 0,
+    /// Monotonic identity source for split windows (see Window.id).
+    next_win_id: u64 = 1,
     markdown_frame: ?*const markdown.Layout = null,
     markdown_frame_buf: usize = std.math.maxInt(usize),
+    markdown_frame_rev: u64 = 0,
+    cell_edit: ?@import("app/table_cell.zig").Edit = null,
+    mermaid: @import("app/mermaid.zig").State = .{},
     markdown_images: std.StringHashMap(union(enum) { loaded: vaxis.Image, failed: void }),
     markdown_placed_images: std.ArrayList(u32) = .empty,
     markdown_visible_images: std.ArrayList(u32) = .empty,
@@ -393,18 +415,25 @@ pub const App = struct {
     /// (Up/Down) or vice versa, or a Tab after an Up would jump to a
     /// random history entry.
     cmd_complete_idx: usize = 0,
+    /// The cached match list is shared by command and filesystem completion.
+    cmd_complete_is_path: bool = false,
     /// What the cmdline collects: an ex command (':') or a buffer search
     /// ('/' forward, '?' backward). Same widget; Enter dispatches differently.
     cmdline_kind: enum { ex, search_fwd, search_bwd } = .ex,
+    cmd_register_pending: bool = false,
+    search_origin: ?struct {
+        workspace: usize,
+        win_id: u64,
+        buf: usize,
+        view: @import("app/view_state.zig").Snapshot,
+    } = null,
     /// Last executed search query (owned) and its direction — for n/N.
     last_search: ?[]u8 = null,
     /// `/`/`?` highlights matches until `:noh`; selections still win.
     search_hl_active: bool = false,
     last_search_bwd: bool = false,
-    /// The command-name match list from the last Tab (owned), so repeated
-    /// Tabs cycle the ORIGINAL matches even after the line becomes a full
-    /// command name (":b" Tab → bnext, Tab → bprev, …). Cleared on any
-    /// command-line entry/exit and on path completion.
+    /// Owned Ex command/path matches from the first Tab. Repeated Tabs
+    /// cycle the original set; edits, history and mode changes invalidate it.
     cmd_complete_names: std.ArrayList([]const u8) = .empty,
     prev_insert_key: ?vaxis.Key = null,
     msg: ?[]u8 = null, // transient status message (owned)
@@ -488,6 +517,10 @@ pub const App = struct {
     // file tree (<leader>e)
     filetree_active: bool = false,
     filetree_sel: usize = 0,
+    /// Files owns its gg prefix; it never enters the editor motion state.
+    filetree_pending_g: bool = false,
+    /// Captured creation directory; command input belongs to the Files float.
+    pending_filetree_create: ?[]u8 = null,
     /// Scroll-window top for the sidebar: the selection moves freely inside
     /// the window; the window scrolls only when it crosses an edge.
     filetree_top: usize = 0,
@@ -506,11 +539,9 @@ pub const App = struct {
     notes: NoteStore = .{},
     /// Ctrl-w seen, awaiting the window-motion key (h/l/j/k).
     pending_window: bool = false,
-    /// Content hash at insert-session entry, so an insert session that ends
-    /// with no net change can clear the dirty flag ("typed then deleted it
-    /// all back" must not mark the buffer modified).
-    insert_base_hash: u64 = 0,
-    insert_was_dirty: bool = false,
+    /// Only an initially clean buffer can become clean again on Insert exit.
+    insert_clean_len: ?u32 = null,
+    insert_scratch_hash: u64 = 0,
     /// cwd root node; its children are the first level (built on first open).
     /// The root node's `path` now holds the ABSOLUTE directory the tree is
     /// rooted at (its own `project_root` at build time), and every child
@@ -531,6 +562,11 @@ pub const App = struct {
     // fuzzy picker (<leader>sf / <leader>st / <leader>sb / <leader>sr / <leader>sk / <leader>sp)
     picker_mode: enum { files, grep, buffers, recent, keymaps, themes, workspaces } = .files,
     picker_active: bool = false,
+    picker_from_home: bool = false,
+    home_search_pending: bool = false,
+    home_search: ?*@import("app/picker_files.zig").HomeSearch = null,
+    home_search_limited: bool = false,
+    home_search_fallback: bool = false,
     picker_files: std.ArrayList([]u8) = .empty, // owned paths (relative to picker_root)
     /// Absolute directory `picker_files` was walked for (owned); null = the
     /// process cwd. The cache is global/shared across workspaces (plan §2.1),
@@ -601,6 +637,12 @@ pub const App = struct {
     /// MarkedString language content). False means literal plaintext: the
     /// popup must not interpret fences/backticks/bold markers.
     nav_hover_markdown: bool = false,
+    /// Explicit K docs own a scroll viewport; automatic signature hints stay
+    /// short and never consume Normal paging keys.
+    nav_hover_action: NavAction = .none,
+    nav_hover_scroll: u32 = 0,
+    nav_hover_visible_rows: u32 = 0,
+    nav_hover_scroll_max: u32 = 0,
     /// Owned location list for gr/gI (uri strings owned per item).
     nav_locations: std.ArrayList(lsp_nav.NavLocation) = .empty,
     nav_list_active: bool = false,
@@ -617,7 +659,10 @@ pub const App = struct {
     nav_float_col: u32 = 0,
 
     // ---- M3a git (gutter / hunks / blame / lazygit) ----
+    navigator_git: @import("app/navigator_git.zig").Monitor = .{},
+
     /// In-flight async git job (one at a time). See GitJob.
+    review: @import("app/git_review.zig").State = .{},
     git_job: ?*GitJob = null,
     /// A status refresh was requested while a job was running: when the
     /// current job completes, spawn another status job (keeps branch/marks
@@ -648,9 +693,9 @@ pub const App = struct {
     blame_move_ms: i64 = 0,
     /// Cached current-line blame ghost label (see BlameGhostLabel).
     blame_ghost_label: ?BlameGhostLabel = null,
-    /// Hunk preview float (<leader>hp); owned patch text.
+    /// Hunk preview float (<leader>gp); owned patch text.
     git_preview: ?GitPreview = null,
-    /// <leader>hp hit while the diff was stale: show the preview when the
+    /// <leader>gp hit while the diff was stale: show the preview when the
     /// status job lands.
     git_preview_pending: bool = false,
     /// A non-status job (blame/apply) requested while another job was
@@ -677,6 +722,10 @@ pub const App = struct {
 
     // insert-mode completion (Ctrl+n and auto-suggest on word chars)
     completion_active: bool = false,
+    completion_path: bool = false,
+    /// End of the existing basename for a path menu opened mid-component.
+    completion_path_end: u32 = 0,
+    completion_path_cache: @import("editor/path_completion.zig").Cache = .{},
     /// Owned candidate items (text + LSP kind for the menu icon).
     completion_words: std.ArrayList(lsp_nav.CompletionItem) = .empty,
     completion_sel: usize = 0,
@@ -855,7 +904,6 @@ pub const App = struct {
     /// M3b1 staged agent edits: one pending diff, thread-scoped.
     agent_edit: app_agent_edit.Session = .{},
     /// M3b3 staged `terminal` approval + running job (session-wide, one).
-    agent_terminal: app_agent_terminal.Session = .{},
 
     // ---- M2.6a keyboard hints (<leader>j) ----
     /// Modal target-selection state (DESIGN.md §19). Pure value: fixed
@@ -873,6 +921,17 @@ pub const App = struct {
     /// state lives here, per-window cursor/viewport in `windows`).
     pub fn cur(self: *App) *Buffer {
         return &self.buffers.items[self.windows.items[self.current_win].buf];
+    }
+
+    /// True while the editor buffer owns the keyboard: the navigator, the AI
+    /// rail's prompt/thread list and a focused embedded terminal all take
+    /// precedence. Emphasis that marks "the active editing scope" yields
+    /// while another surface owns input; input routing itself is unchanged.
+    pub fn editorOwnsKeys(self: *App) bool {
+        if (self.focus != .buffer) return false;
+        if (self.ai.focus != .editor) return false;
+        if (term.supported) if (self.term_pane) |pane| if (pane.focused) return false;
+        return true;
     }
 
     /// Monotonic milliseconds since boot for animation timing. Never used as
@@ -901,35 +960,51 @@ pub const App = struct {
         return win.width > 40 and win.height >= 10;
     }
 
-    /// Reserved cells around the editor+tabs surface. All three are 0 unless
-    /// the demo is active; layout code adds them instead of branching.
-    pub fn frameTopInset(self: *App) u32 {
-        return if (self.focusFrameActive()) 1 else 0;
-    }
-
-    pub fn frameSideInset(self: *App) u32 {
-        return if (self.focusFrameActive()) 1 else 0;
-    }
-
-    pub fn frameBottomInset(self: *App) u32 {
-        return if (self.focusFrameActive()) 1 else 0;
-    }
-
-    /// True while the editor buffer owns the keyboard: the navigator, the AI
-    /// rail's prompt/thread list and a focused embedded terminal all take
-    /// precedence. Mirrors input.zig's dispatch order so the #10 demo frame
-    /// never claims focus while another surface would receive the next key;
-    /// input routing itself is unchanged.
-    pub fn editorOwnsKeys(self: *App) bool {
-        if (self.focus != .buffer) return false;
-        if (self.ai.rail_open and self.ai.focus != .editor) return false;
-        if (term.supported) if (self.term_pane) |pane| if (pane.focused) return false;
-        return true;
+    pub fn frameInset(self: *App) u32 {
+        return @intFromBool(self.focusFrameActive());
     }
 
     /// The focused window's viewport top (first visible line).
     pub fn curViewTop(self: *App) *u32 {
         return &self.windows.items[self.current_win].view_top;
+    }
+
+    /// Allocate the stable identity of a new split window.
+    pub fn newWindowId(self: *App) u64 {
+        const id = self.next_win_id;
+        self.next_win_id +%= 1;
+        if (self.next_win_id == 0) self.next_win_id = 1; // skip a wrapped id
+        return id;
+    }
+
+    /// Remember `w`'s cursor/viewport for the buffer it currently shows.
+    /// Best-effort: losing a saved position is not worth failing a switch.
+    pub fn saveWindowView(self: *App, w: *Window) void {
+        const buf = &self.buffers.items[w.buf];
+        buf.views.save(self.alloc, w.id, .{
+            .cursor = w.cursor,
+            .view_top = w.view_top,
+            .view_wrap = w.view_wrap,
+            .view_pinned = w.view_pinned,
+        }) catch {};
+    }
+
+    /// Install `w`'s saved position for the buffer it now shows, validated
+    /// against the current document. A window that has never shown this
+    /// buffer starts at the top — never at the previous buffer's cursor
+    /// clamped to the new document length.
+    pub fn restoreWindowView(self: *App, w: *Window) void {
+        const buf = &self.buffers.items[w.buf];
+        const snap = if (buf.views.get(w.id)) |s| app_view.clamp(&buf.pt, s) else app_view.Snapshot{};
+        w.cursor = snap.cursor;
+        w.view_top = snap.view_top;
+        w.view_wrap = snap.view_wrap;
+        w.view_pinned = snap.view_pinned;
+        // Fold state is per buffer and may have changed (or been dropped)
+        // while another document was shown: a hidden body is not a legal
+        // cursor/viewport line.
+        w.cursor = foldSnapPos(buf, w.cursor);
+        if (foldCovering(buf, w.view_top)) |f| w.view_top = f.start;
     }
 
     /// Height (in text rows) of the focused window's leaf rect. Runs the same
@@ -943,7 +1018,7 @@ pub const App = struct {
         if (height <= status_row_count) return 1;
         const a = arena.allocator();
         const content_rows = self.editorContentRows(a);
-        const layout = self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return content_rows;
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return content_rows;
         for (layout.leaves) |leaf| {
             if (leaf.win == self.current_win) return leaf.height;
         }
@@ -955,19 +1030,19 @@ pub const App = struct {
     /// math as focusedWinHeight so H/M/L and zz/zt/zb count wrapped rows
     /// the way the renderer draws them.
     pub fn focusedContentWidth(self: *App) u32 {
-        const gutter = self.gutterWidth(self.cur().pt.lineCount());
+        const count = self.cur().pt.lineCountUpperBound();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const win = self.vx.window();
         const height: u32 = win.height;
-        if (height <= status_row_count) return @max(win.width -| gutter, 1);
+        if (height <= status_row_count) return @max(win.width -| self.gutterWidthFor(count, win.width), 1);
         const a = arena.allocator();
         const content_rows = self.editorContentRows(a);
-        const layout = self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return @max(self.editorAreaWidth() -| gutter, 1);
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return @max(self.editorAreaWidth() -| self.gutterWidthFor(count, self.editorAreaWidth()), 1);
         for (layout.leaves) |leaf| {
-            if (leaf.win == self.current_win) return @max(leaf.width -| gutter, 1);
+            if (leaf.win == self.current_win) return @max(leaf.width -| self.gutterWidthFor(count, leaf.width), 1);
         }
-        return @max(self.editorAreaWidth() -| gutter, 1);
+        return @max(self.editorAreaWidth() -| self.gutterWidthFor(count, self.editorAreaWidth()), 1);
     }
 
     /// H/M/L: resolve a viewport motion to a document LINE using the focused
@@ -977,9 +1052,10 @@ pub const App = struct {
     pub fn viewMotionTargetLine(self: *App, motion: editor.Motion.Motion) ?u32 {
         const w = &self.windows.items[self.current_win];
         const buf = &self.buffers.items[w.buf];
-        const line_count = buf.pt.lineCount();
+        if (motion != .view_top_line and motion != .view_middle_line and motion != .view_bottom_line) return null;
         const height = self.focusedWinHeight();
-        const top = @min(w.view_top, line_count - 1);
+        const top = buf.pt.clampLine(w.view_top);
+        const line_count = if (buf.folds.items.len == 0) buf.pt.clampLine(top +| height) + 1 else buf.pt.lineCount();
         // walk VISIBLE lines from the top, counting soft-WRAPPED rows: a
         // closed fold is one screen row and a long line is several, so
         // M/L can't be top + height (they'd overshoot past hidden lines
@@ -1044,7 +1120,7 @@ pub const App = struct {
     /// The closed fold whose header is `line`, if any.
     pub fn foldAt(buf: *const Buffer, line: u32) ?editor.fold.Range {
         for (buf.folds.items) |f| {
-            if (f.start == line) return f;
+            if (f.range.start == line) return f.range;
         }
         return null;
     }
@@ -1054,8 +1130,8 @@ pub const App = struct {
     pub fn foldCovering(buf: *const Buffer, line: u32) ?editor.fold.Range {
         var best: ?editor.fold.Range = null;
         for (buf.folds.items) |f| {
-            if (line > f.start and line <= f.end) {
-                if (best == null or f.start < best.?.start) best = f;
+            if (line > f.range.start and line <= f.range.end) {
+                if (best == null or f.range.start < best.?.start) best = f.range;
             }
         }
         return best;
@@ -1102,11 +1178,11 @@ pub const App = struct {
                 for (ranges) |r| {
                     const covered = blk: {
                         for (buf.folds.items) |f| {
-                            if (r.start > f.start and r.end <= f.end) break :blk true;
+                            if (r.start > f.range.start and r.end <= f.range.end) break :blk true;
                         }
                         break :blk false;
                     };
-                    if (!covered) try buf.folds.append(self.alloc, r);
+                    if (!covered) try buf.folds.append(self.alloc, editor.fold.Closed.init(&buf.pt, r));
                 }
                 self.snapCursorOutOfFold();
             },
@@ -1124,8 +1200,8 @@ pub const App = struct {
                 // otherwise (zc, or za on an open fold) close `target`.
                 var closed_hit: ?usize = null;
                 for (buf.folds.items, 0..) |f, i| {
-                    if (line >= f.start and line <= f.end) {
-                        if (closed_hit == null or f.start > buf.folds.items[closed_hit.?].start) closed_hit = i;
+                    if (line >= f.range.start and line <= f.range.end) {
+                        if (closed_hit == null or f.range.start > buf.folds.items[closed_hit.?].range.start) closed_hit = i;
                     }
                 }
                 const want_open = action == .fold_open or (action == .fold_toggle and closed_hit != null);
@@ -1139,7 +1215,7 @@ pub const App = struct {
                     while (true) {
                         const already = blk: {
                             for (buf.folds.items) |f| {
-                                if (f.start == r.start) break :blk true;
+                                if (f.range.start == r.start) break :blk true;
                             }
                             break :blk false;
                         };
@@ -1149,10 +1225,10 @@ pub const App = struct {
                         if (outer == null) return;
                         r = outer.?;
                     }
-                    try buf.folds.append(self.alloc, r);
-                    std.mem.sort(editor.fold.Range, buf.folds.items, {}, struct {
-                        fn lt(_: void, x: editor.fold.Range, y: editor.fold.Range) bool {
-                            return x.start < y.start;
+                    try buf.folds.append(self.alloc, editor.fold.Closed.init(&buf.pt, r));
+                    std.mem.sort(editor.fold.Closed, buf.folds.items, {}, struct {
+                        fn lt(_: void, x: editor.fold.Closed, y: editor.fold.Closed) bool {
+                            return x.range.start < y.range.start;
                         }
                     }.lt);
                     self.snapCursorOutOfFold();
@@ -1222,10 +1298,14 @@ pub const App = struct {
     /// (vim: the split command focuses the new window).
     pub fn splitWindow(self: *App, dir: SplitDir) !void {
         const cur_win = self.current_win;
+        const src = self.windows.items[cur_win];
         try self.windows.append(self.alloc, .{
-            .buf = self.windows.items[cur_win].buf,
-            .cursor = self.windows.items[cur_win].cursor,
-            .view_top = self.windows.items[cur_win].view_top,
+            .id = self.newWindowId(),
+            .buf = src.buf,
+            .cursor = src.cursor,
+            .view_top = src.view_top,
+            .view_wrap = src.view_wrap,
+            .view_pinned = src.view_pinned,
         });
         const new_idx: usize = self.windows.items.len - 1;
         // the new pane (which takes focus) is the last to SHOW the shared
@@ -1328,11 +1408,13 @@ pub const App = struct {
         col: u32,
         height: u32,
         width: u32,
+        /// Header cells are owned by this pane, immediately above its body.
+        header_rows: u32 = 0,
     };
 
     /// One window separator line (vim statusline semantics): the boundary
-    /// between two panes, drawn OVER the leaf buffers so the layout math is
-    /// untouched. Horizontal splits get a full "─" row at `row`; vertical
+    /// between two panes, owning cells excluded from both leaf rectangles.
+    /// Horizontal splits get a full "─" row at `row`; vertical
     /// splits a "│" column at `col`. `len` is the extent in the separator's
     /// own direction (cells). `active` marks the separators adjacent to the
     /// focused window (the path from the root to the current leaf), drawn
@@ -1366,6 +1448,12 @@ pub const App = struct {
             .height = content_rows,
             .width = total_width,
         }, &leaves, &seps);
+        for (leaves.items) |*leaf| {
+            const chrome_rows = split_layout.headerRows(leaf.height, leaf.width);
+            leaf.row += chrome_rows;
+            leaf.height -= chrome_rows;
+            leaf.header_rows = chrome_rows;
+        }
         return .{ .leaves = try leaves.toOwnedSlice(a), .seps = try seps.toOwnedSlice(a) };
     }
 
@@ -1374,8 +1462,9 @@ pub const App = struct {
             .leaf => |i| try out.append(a, .{ .win = i, .row = rect.row, .col = rect.col, .height = rect.height, .width = rect.width }),
             .split => |*s| switch (s.dir) {
                 .horizontal => {
-                    const h1 = rect.height / 2;
-                    try seps.append(a, .{
+                    const axis = split_layout.divide(rect.height);
+                    const h1 = axis.first;
+                    if (axis.separator > 0) try seps.append(a, .{
                         .row = rect.row + h1,
                         .col = rect.col,
                         .len = rect.width,
@@ -1383,11 +1472,12 @@ pub const App = struct {
                         .active = self.subTreeHasLeaf(node, self.current_win),
                     });
                     try self.layoutNode(a, s.a, .{ .win = 0, .row = rect.row, .col = rect.col, .height = h1, .width = rect.width }, out, seps);
-                    try self.layoutNode(a, s.b, .{ .win = 0, .row = rect.row + h1, .col = rect.col, .height = rect.height - h1, .width = rect.width }, out, seps);
+                    try self.layoutNode(a, s.b, .{ .win = 0, .row = rect.row + h1 + axis.separator, .col = rect.col, .height = axis.second, .width = rect.width }, out, seps);
                 },
                 .vertical => {
-                    const w1 = rect.width / 2;
-                    try seps.append(a, .{
+                    const axis = split_layout.divide(rect.width);
+                    const w1 = axis.first;
+                    if (axis.separator > 0) try seps.append(a, .{
                         .row = rect.row,
                         .col = rect.col + w1,
                         .len = rect.height,
@@ -1395,7 +1485,7 @@ pub const App = struct {
                         .active = self.subTreeHasLeaf(node, self.current_win),
                     });
                     try self.layoutNode(a, s.a, .{ .win = 0, .row = rect.row, .col = rect.col, .height = rect.height, .width = w1 }, out, seps);
-                    try self.layoutNode(a, s.b, .{ .win = 0, .row = rect.row, .col = rect.col + w1, .height = rect.height, .width = rect.width - w1 }, out, seps);
+                    try self.layoutNode(a, s.b, .{ .win = 0, .row = rect.row, .col = rect.col + w1 + axis.separator, .height = rect.height, .width = axis.second }, out, seps);
                 },
             },
         }
@@ -1411,6 +1501,9 @@ pub const App = struct {
         }
         const cur_win = self.current_win;
         const root = self.win_root orelse return;
+        // The removed window is gone for good; its saved positions in every
+        // buffer are unreachable state (ids are never reused).
+        for (self.buffers.items) |*buf| buf.views.removeWindow(self.windows.items[cur_win].id);
         const new_root = self.removeWindow(root, cur_win) orelse unreachable; // ≥2 windows: never the root itself
         self.win_root = new_root;
         _ = self.windows.orderedRemove(cur_win);
@@ -1491,7 +1584,7 @@ pub const App = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const content_rows = self.editorContentRows(a);
-        const layout = self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return null;
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return null;
         const leaves = layout.leaves;
         var cur_rect: ?LeafRect = null;
         for (leaves) |lr| {
@@ -1505,6 +1598,10 @@ pub const App = struct {
         var best_score: i64 = std.math.maxInt(i64);
         for (leaves) |lr| {
             if (lr.win == self.current_win) continue;
+            // Invisible leaves have no focusable cells. In particular,
+            // several zero-width siblings share an edge and would trap
+            // directional navigation bouncing between those siblings.
+            if (lr.width == 0 or lr.height == 0) continue;
             const in_dir = switch (dir) {
                 .left => lr.col + lr.width <= cr.col,
                 .right => lr.col >= cr.col + cr.width,
@@ -1587,6 +1684,7 @@ pub const App = struct {
             .env_map = init.environ_map,
             .theme = theme.withItalics(theme.default, !std.mem.eql(u8, init.environ_map.get("OZ_NO_ITALIC") orelse "", "1")),
             .italics_enabled = !std.mem.eql(u8, init.environ_map.get("OZ_NO_ITALIC") orelse "", "1"),
+            .scope_underline = !std.mem.eql(u8, init.environ_map.get("OZ_NO_SCOPE_UNDERLINE") orelse "", "1"),
             .demo_focus_frame = std.mem.eql(u8, init.environ_map.get("OZ_DEMO_FOCUS_FRAME") orelse "", "1"),
             .vx = vx,
             .tty = tty,
@@ -1607,7 +1705,7 @@ pub const App = struct {
             .history = buffer.History.init(init.gpa),
         });
         // one window showing buffer 0 (the initial empty buffer)
-        try self.windows.append(init.gpa, .{ .buf = 0 });
+        try self.windows.append(init.gpa, .{ .buf = 0, .id = self.newWindowId() });
         const leaf = try init.gpa.create(WinNode);
         leaf.* = .{ .leaf = 0 };
         self.win_root = leaf;
@@ -1644,7 +1742,13 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        @import("app/mermaid.zig").State.deinit(self);
+        if (self.home_search) |job| job.destroy();
+        if (self.cell_edit) |*cell| cell.deinit(self.alloc);
+        if (self.pending_filetree_create) |path| self.alloc.free(path);
+        self.navigator_git.deinit(self);
         self.loop.stop();
+        self.review.deinit(self.alloc);
         // An in-flight LSP attach must be cancelled and joined before the
         // pieces it borrows (env_map, io, the vaxis loop its wake posts to)
         // go away.
@@ -1654,7 +1758,6 @@ pub const App = struct {
         self.deinitAi();
         self.deinitInline();
         self.deinitAgentEdit();
-        self.deinitAgentTerminal();
         var image_it = self.markdown_images.iterator();
         while (image_it.next()) |entry| {
             switch (entry.value_ptr.*) {
@@ -1743,15 +1846,13 @@ pub const App = struct {
         self.inlay_hints.deinit(self.alloc);
         for (self.completion_words.items) |*it| it.deinit(self.alloc);
         self.completion_words.deinit(self.alloc);
+        self.completion_path_cache.deinit(self.alloc);
         // M3a git state
         if (self.git_job) |job| {
             if (job.thread) |t| t.join(); // let the worker finish, then free
             self.alloc.free(job.path);
             self.alloc.free(job.cwd);
-            if (job.work_path) |w| {
-                std.Io.Dir.cwd().deleteFile(self.io, w) catch {};
-                self.alloc.free(w);
-            }
+            job.diff.deinit(self.alloc);
             if (job.out) |o| self.alloc.free(o);
             if (job.branch) |b| self.alloc.free(b);
             if (job.msg) |m| self.alloc.free(m);
@@ -1820,6 +1921,7 @@ pub const App = struct {
     pub const syncCompletionContext = @import("app/completion.zig").syncCompletionContext;
     pub const invalidateCompletionContext = @import("app/completion.zig").invalidateCompletionContext;
     pub const navHoverAlive = @import("app/navigation.zig").navHoverAlive;
+    pub const scrollHover = @import("app/navigation.zig").scrollHover;
     pub const syncPassiveFocus = @import("app/navigation.zig").syncPassiveFocus;
     pub const clearNavOverlays = @import("app/navigation.zig").clearNavOverlays;
     pub const clearHover = @import("app/navigation.zig").clearHover;
@@ -1863,7 +1965,6 @@ pub const App = struct {
     pub const gitRefreshSoon = @import("app/git.zig").gitRefreshSoon;
     pub const gitShiftForEdit = @import("app/git.zig").gitShiftForEdit;
     pub const gitShiftInsertAt = @import("app/git.zig").gitShiftInsertAt;
-    pub const snapshotGitWork = @import("app/git.zig").snapshotGitWork;
     pub const gotoHunk = @import("app/git.zig").gotoHunk;
     pub const applyHunk = @import("app/git.zig").applyHunk;
     pub const previewHunk = @import("app/git.zig").previewHunk;
@@ -1880,10 +1981,11 @@ pub const App = struct {
     pub const targetWindowForOpen = @import("app/buffers.zig").targetWindowForOpen;
     pub const loadPieceTable = @import("app/buffers.zig").loadPieceTable;
     pub const openInBuffer = @import("app/buffers.zig").openInBuffer;
+    pub const openInCurrentWindow = @import("app/buffers.zig").openInCurrentWindow;
+    pub const splitFileWindow = @import("app/buffers.zig").splitFileWindow;
     pub const teardownLsp = @import("app/buffers.zig").teardownLsp;
     pub const closeBufferAt = @import("app/buffers.zig").closeBufferAt;
     pub const closeCurrentBuffer = @import("app/buffers.zig").closeCurrentBuffer;
-    pub const contentHash = @import("app/buffers.zig").contentHash;
     pub const beginInsertSession = @import("app/buffers.zig").beginInsertSession;
     pub const endInsertSession = @import("app/buffers.zig").endInsertSession;
     // ---- workspace → src/app/workspace.zig ----
@@ -1898,6 +2000,7 @@ pub const App = struct {
     pub const curWsName = @import("app/workspace.zig").curWsName;
     // ---- cmdline → src/app/cmdline.zig ----
     pub const handleCommandKey = @import("app/cmdline.zig").handleCommandKey;
+    pub const pasteCommandText = @import("app/cmdline.zig").pasteCommandText;
     pub const completeCommandName = @import("app/cmdline.zig").completeCommandName;
     pub const completeCommandPath = @import("app/cmdline.zig").completeCommandPath;
     pub const clearCmdCompleteNames = @import("app/cmdline.zig").clearCmdCompleteNames;
@@ -1913,8 +2016,12 @@ pub const App = struct {
     // ---- search → src/app/search.zig ----
     pub const execSearch = @import("app/search.zig").execSearch;
     pub const repeatSearch = @import("app/search.zig").repeatSearch;
-    pub const findInPieces = @import("app/search.zig").findInPieces;
     pub const searchOnce = @import("app/search.zig").searchOnce;
+    pub const beginSearch = @import("app/search.zig").beginSearch;
+    pub const restoreSearchOrigin = @import("app/search.zig").restoreSearchOrigin;
+    pub const previewSearch = @import("app/search.zig").previewSearch;
+    pub const activeSearchQuery = @import("app/search.zig").activeSearchQuery;
+    pub const searchCountText = @import("app/search.zig").searchCountText;
     pub const leadingIndent = @import("app/search.zig").leadingIndent;
     pub const invalidateInlayHints = @import("app/search.zig").invalidateInlayHints;
     pub const adjustInlayHintsInsert = @import("app/search.zig").adjustInlayHintsInsert;
@@ -2045,13 +2152,16 @@ pub const App = struct {
     pub const lspHandler = @import("app/lsp.zig").lspHandler;
     pub const markDirtyBase = @import("app/lsp.zig").markDirtyBase;
     pub const markDirty = @import("app/lsp.zig").markDirty;
+    // fold-aware edit/history wrappers (app/fold_edit.zig)
+    pub const recordEdit = @import("app/fold_edit.zig").recordEdit;
+    pub const recordEditBuffer = @import("app/fold_edit.zig").recordEditBuffer;
+    pub const historyApply = @import("app/fold_edit.zig").historyApply;
+    pub const reanchorAfterDirectReplace = @import("app/fold_edit.zig").reanchorAfterDirectReplace;
     pub const markDirtyHistory = @import("app/lsp.zig").markDirtyHistory;
     pub const markDirtyRange = @import("app/lsp.zig").markDirtyRange;
     pub const syncLspFull = @import("app/lsp.zig").syncLspFull;
     // ---- picker → src/app/picker.zig ----
     pub const openPicker = @import("app/picker.zig").openPicker;
-    pub const walkDir = @import("app/picker.zig").walkDir;
-    pub const walkInto = @import("app/picker.zig").walkInto;
     pub const openBufferPicker = @import("app/picker.zig").openBufferPicker;
     pub const openRecentPicker = @import("app/picker.zig").openRecentPicker;
     pub const openKeymapPicker = @import("app/picker.zig").openKeymapPicker;
@@ -2077,6 +2187,7 @@ pub const App = struct {
     pub const execMacro = @import("app/macro.zig").execMacro;
     pub const macroStopRecord = @import("app/macro.zig").macroStopRecord;
     // ---- highlight → src/app/highlight.zig ----
+    pub const newHighlighter = @import("app/highlight.zig").newHighlighter;
     pub const visibleSpansFor = @import("app/highlight.zig").visibleSpansFor;
     pub const visibleDecorsFor = @import("app/highlight.zig").visibleDecorsFor;
     pub const visibleMarkdownFor = @import("app/highlight.zig").visibleMarkdownFor;
@@ -2092,6 +2203,7 @@ pub const App = struct {
     pub const toggleAiFocus = app_ai.toggleAiFocus;
     pub const clearAgentFocus = app_ai.clearAgentFocus;
     pub const focusAiRail = app_ai.focusAiRail;
+    pub const prepareAiRail = app_ai.prepareAiRail;
     pub const aiNewThread = app_ai.aiNewThread;
     pub const aiSelectThread = app_ai.aiSelectThread;
     pub const aiFocusPrompt = app_ai.aiFocusPrompt;
@@ -2162,15 +2274,19 @@ pub const App = struct {
     // ---- staged terminal tool approval (M3b3) → src/app/agent_terminal.zig ----
     pub const deinitAgentTerminal = app_agent_terminal.deinitAgentTerminal;
     pub const agentTerminalPendingCount = app_agent_terminal.pendingCount;
+    pub const aiAcpAction = app_ai.aiAcpAction;
+    pub const aiApprovalAttention = app_ai.aiApprovalAttention;
+    pub const aiTurnGrantActive = app_ai.aiTurnGrantActive;
+    pub const aiFocusApproval = app_ai.aiFocusApproval;
     pub const aiAgentTerminalAllow = app_ai.aiAgentTerminalAllow;
     pub const aiAgentTerminalDeny = app_ai.aiAgentTerminalDeny;
     pub const drainTerminal = app_ai.drainTerminal;
     pub const AgentTerminalSession = app_agent_terminal.Session;
     // ---- render → src/app/render.zig ----
     pub const tabBarRows = @import("app/render.zig").tabBarRows;
+    pub const editorContentTop = @import("app/render.zig").editorContentTop;
     pub const editorContentRows = @import("app/render.zig").editorContentRows;
     pub const drawEditorFocusFrame = @import("app/render.zig").drawEditorFocusFrame;
-    pub const tabLayerCount = @import("app/render.zig").tabLayerCount;
     pub const contentTop = @import("app/render.zig").contentTop;
     pub const navigatorMode = @import("app/render.zig").navigatorMode;
     pub const contentCol = @import("app/render.zig").contentCol;
@@ -2178,6 +2294,7 @@ pub const App = struct {
     pub const navigatorBodyTop = @import("app/render.zig").navigatorBodyTop;
     pub const navigatorPeekActive = @import("app/render.zig").navigatorPeekActive;
     pub const gutterWidth = @import("app/render.zig").gutterWidth;
+    pub const gutterWidthFor = @import("app/render.zig").gutterWidthFor;
     pub const lineCellCol = @import("app/render.zig").lineCellCol;
     pub const textWidth = @import("app/render.zig").textWidth;
     pub const utf16Column = @import("app/render.zig").utf16Column;
@@ -2191,11 +2308,8 @@ pub const App = struct {
     pub const blankContextLevels = @import("app/render.zig").blankContextLevels;
     pub const renderWindowLines = @import("app/render.zig").renderWindowLines;
     pub const hoverFenceSegs = @import("app/render.zig").hoverFenceSegs;
-    pub const hoverBlankSegs = @import("app/render.zig").hoverBlankSegs;
     pub const hoverCodeLineSegs = @import("app/render.zig").hoverCodeLineSegs;
     pub const hoverLineSegs = @import("app/render.zig").hoverLineSegs;
-    pub const hoverPlainLineSegs = @import("app/render.zig").hoverPlainLineSegs;
-    pub const drawRichPopup = @import("app/render.zig").drawRichPopup;
     pub const drawStatusChrome = @import("app/render.zig").drawStatusChrome;
     pub const drawBufferTabPlan = @import("app/render.zig").drawBufferTabPlan;
     pub const render = @import("app/render.zig").render;

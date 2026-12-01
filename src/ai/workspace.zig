@@ -120,6 +120,37 @@ pub const Metrics = struct {
     prompt_row: ?u32 = null,
 };
 
+/// Coding mode gives the conversation the space otherwise occupied by the
+/// thread browser. Ctrl-w a still exposes the full list using metrics().
+pub fn compactMetrics(rail_rows: u32, tab: WorkboxTab) Metrics {
+    var out = metrics(rail_rows, tab);
+    if (rail_rows < 9) return out;
+    const reclaimed = out.body_top - 5;
+    out.group_row = 1;
+    out.thread_top = 1;
+    out.thread_rows = 0;
+    out.divider_row = 1;
+    out.workbox_header_row = 2;
+    out.tabs_row = 3;
+    out.tabs_sep_row = 4;
+    out.body_top = 5;
+    out.body_rows += reclaimed;
+    return out;
+}
+
+test "ai workspace: collapsed thread browser gives rows to the body and preserves composer" {
+    for (9..161) |rows| for ([_]WorkboxTab{ .chat, .changes, .tools, .terminal }) |tab| {
+        const full = metrics(@intCast(rows), tab);
+        const compact = compactMetrics(@intCast(rows), tab);
+        try std.testing.expectEqual(@as(u32, 0), compact.thread_rows);
+        try std.testing.expectEqual(full.context_row, compact.context_row);
+        try std.testing.expectEqual(full.prompt_row, compact.prompt_row);
+        try std.testing.expectEqual(full.body_top + full.body_rows, compact.body_top + compact.body_rows);
+        try std.testing.expect(compact.body_rows > full.body_rows);
+        try std.testing.expect(compact.tabs_row < compact.body_top);
+    };
+}
+
 pub fn metrics(rail_rows: u32, tab: WorkboxTab) Metrics {
     if (rail_rows == 0) return .{};
     if (rail_rows < 9) {
@@ -177,7 +208,7 @@ pub fn metrics(rail_rows: u32, tab: WorkboxTab) Metrics {
 // Focus policy
 // ---------------------------------------------------------------------------
 
-pub const Focus = enum { editor, rail, prompt };
+pub const Focus = enum { editor, rail, prompt, approval };
 
 pub const WorkboxTab = enum { chat, changes, tools, terminal };
 
@@ -260,6 +291,7 @@ pub const ToolStatus = enum {
 
 pub const Message = struct {
     role: Role,
+    display_only: bool = false,
     /// What the transcript shows (the user's typed prompt / assistant text /
     /// a bounded tool-result excerpt).
     text: []u8,
@@ -297,9 +329,24 @@ pub const Message = struct {
 pub const Thread = struct {
     id: u64,
     title: []u8,
+    /// Per-process numeric IDs remain keyboard shortcuts. The random key
+    /// names the journal across processes and workspaces.
+    key: [32]u8 = @splat(0),
+    root: ?[]u8 = null,
+    subject: ?[]u8 = null,
+    created_ms: i64 = 0,
+    updated_ms: i64 = 0,
+    disk_size: usize = 0,
+    valid_size: usize = 0,
+    journal_hashes: std.ArrayList(u64) = .empty,
+    acp_session: ?[]u8 = null,
+    acp_local_only: bool = false,
     messages: std.ArrayList(Message) = .empty,
     input: std.ArrayList(u8) = .empty,
+    input_cursor: usize = 0,
+    input_kill: std.ArrayList(u8) = .empty,
     status: Status = .idle,
+    unread_done: bool = false,
     error_text: ?[]u8 = null,
     /// Last request's transport phase, timing and token/context accounting.
     request: RequestTelemetry = .{},
@@ -311,19 +358,32 @@ pub const Thread = struct {
     /// Last rendered transcript geometry (for scroll bounds).
     total_rows: u32 = 0,
     view_rows: u32 = 0,
-    /// Set on cancel / switching away: late worker events must not touch
+    /// Set on explicit cancel: late worker events must not touch
     /// this thread's conversation.
     cancel_requested: bool = false,
+    /// An in-memory grant for this user turn, revoked when leaving the thread.
+    acp_turn_grant: ?u64 = null,
 
-    fn deinit(self: *Thread, alloc: std.mem.Allocator) void {
+    pub fn deinit(self: *Thread, alloc: std.mem.Allocator) void {
         for (self.messages.items) |*m| m.deinit(alloc);
         self.messages.deinit(alloc);
         self.input.deinit(alloc);
+        self.input_kill.deinit(alloc);
         if (self.error_text) |e| alloc.free(e);
+        self.journal_hashes.deinit(alloc);
+        if (self.root) |v| alloc.free(v);
+        if (self.subject) |v| alloc.free(v);
+        if (self.acp_session) |v| alloc.free(v);
         alloc.free(self.title);
     }
 
+    pub fn clearInput(self: *Thread) void {
+        self.input.clearRetainingCapacity();
+        self.input_cursor = 0;
+    }
+
     pub fn statusLabel(self: *const Thread) []const u8 {
+        if (self.status == .idle and self.unread_done) return "done";
         return switch (self.status) {
             .idle => "idle",
             .streaming => "streaming…",
@@ -336,8 +396,8 @@ pub const Thread = struct {
 pub const SelectResult = struct {
     /// Index that was active before the switch.
     prev: usize,
-    /// True when the previous thread was streaming and has now been
-    /// cancelled. The caller must also signal its transport client.
+    /// Kept for callers that previously signalled cancel on selection.
+    /// Selection now always returns false; explicit cancel owns shutdown.
     cancelled: bool,
 };
 
@@ -362,24 +422,15 @@ pub const Threads = struct {
         return self.items.items.len - 1;
     }
 
-    /// Switch the active thread. Switching away from a streaming thread
-    /// cancels it (status cancelled, transcript frozen). One streaming
-    /// thread at a time is therefore enforced by construction.
+    /// Selection changes the view, never the lifetime of another thread.
+    /// Explicit cancel is the only operation that freezes late responses.
     pub fn select(self: *Threads, idx: usize) SelectResult {
         std.debug.assert(idx < self.items.items.len);
         const prev = self.active;
-        if (prev == idx) return .{ .prev = prev, .cancelled = false };
-        var cancelled = false;
-        if (prev < self.items.items.len) {
-            const old = &self.items.items[prev];
-            if (old.status == .streaming) {
-                old.cancel_requested = true;
-                old.status = .cancelled;
-                cancelled = true;
-            }
-        }
+        if (prev != idx) self.items.items[prev].acp_turn_grant = null;
         self.active = idx;
-        return .{ .prev = prev, .cancelled = cancelled };
+        self.items.items[idx].unread_done = false;
+        return .{ .prev = prev, .cancelled = false };
     }
 
     pub fn activeThread(self: *Threads) *Thread {
@@ -495,6 +546,53 @@ pub const Threads = struct {
         return t.messages.items.len - 1;
     }
 
+    /// Match only this user turn. A harness can reuse IDs in later turns.
+    /// Bound the number of display cards independently of the tool runner.
+    pub fn applyAcpTool(self: *Threads, alloc: std.mem.Allocator, idx: usize, update: @import("acp.zig").ToolUpdate) !void {
+        const t = &self.items.items[idx];
+        if (t.status != .streaming or t.cancel_requested) return;
+        var count: usize = 0;
+        var i = t.messages.items.len;
+        const status: ?ToolStatus = if (update.status) |st| switch (st) {
+            .running => .running,
+            .ok => .ok,
+            .err => .err,
+        } else null;
+        while (i > 0) {
+            i -= 1;
+            const m = &t.messages.items[i];
+            if (m.role == .user) break;
+            if (!m.display_only or m.role != .tool) continue;
+            count += 1;
+            if (!std.mem.eql(u8, m.tool_call_id.?, update.id)) continue;
+            if (update.title) |title| try replaceString(alloc, &m.tool_name, title);
+            if (update.args) |args| try replaceString(alloc, &m.tool_args, args);
+            if (update.output) |body| {
+                const summary = try @import("agent.zig").resultExcerpt(alloc, body, 160);
+                defer alloc.free(summary);
+                try self.setToolOutcome(alloc, idx, i, status orelse m.tool_status, summary, body, 0);
+            } else if (status) |st| m.tool_status = st;
+            return;
+        }
+        if (count >= 64) return;
+        self.dropEmptyAssistant(alloc, idx);
+        const card = try self.appendToolMessage(alloc, idx, update.id, update.title orelse "tool", update.args orelse "", status orelse .running, update.output orelse "");
+        const m = &t.messages.items[card];
+        m.display_only = true;
+        if (update.output) |body| {
+            const summary = try @import("agent.zig").resultExcerpt(alloc, body, 160);
+            alloc.free(m.text);
+            m.text = summary;
+        }
+    }
+
+    fn replaceString(alloc: std.mem.Allocator, dst: *?[]u8, value: []const u8) !void {
+        if (dst.*) |old| if (std.mem.eql(u8, old, value)) return;
+        const copy = try alloc.dupe(u8, value);
+        if (dst.*) |old| alloc.free(old);
+        dst.* = copy;
+    }
+
     /// Replace a tool card's display/API content and status in place. The
     /// old buffers are freed exactly once; on OOM the card is left untouched
     /// (the caller reports the failure instead of corrupting the transcript).
@@ -547,7 +645,7 @@ pub const Threads = struct {
         msg.tool_status = status;
     }
 
-    /// Freeze every running tool card as cancelled (Ctrl+c / thread switch).
+    /// Freeze every running tool card as cancelled (explicit Ctrl+c).
     /// No result may later overwrite them because the app invalidates the
     /// job generation first.
     pub fn cancelRunningTools(self: *Threads, idx: usize) void {
@@ -568,6 +666,7 @@ pub const Threads = struct {
         const t = &self.items.items[idx];
         if (t.status != .streaming or t.cancel_requested) return false;
         if (t.messages.items.len == 0) return false;
+        if (t.messages.items[t.messages.items.len - 1].display_only) try self.beginAssistant(alloc, idx);
         const last = &t.messages.items[t.messages.items.len - 1];
         if (last.role != .assistant) return false;
         const merged = try std.mem.concat(alloc, u8, &.{ last.text, text });
@@ -587,6 +686,7 @@ pub const Threads = struct {
             t.error_text = null;
         }
         t.status = .streaming;
+        t.unread_done = false;
         t.cancel_requested = false;
         t.scroll = 0;
         t.auto_scroll = true;
@@ -596,7 +696,10 @@ pub const Threads = struct {
 
     pub fn finish(self: *Threads, idx: usize) void {
         const t = &self.items.items[idx];
-        if (t.status == .streaming) t.status = .idle;
+        if (t.status == .streaming) {
+            t.status = .idle;
+            t.unread_done = idx != self.active;
+        }
     }
 
     pub fn fail(self: *Threads, alloc: std.mem.Allocator, idx: usize, text: []const u8) void {
@@ -606,7 +709,7 @@ pub const Threads = struct {
         t.status = .err;
     }
 
-    /// Ctrl+c / switching away. Returns true when a live stream was marked
+    /// Explicit Ctrl+c. Returns true when a live stream was marked
     /// cancelled (the caller then asks the transport to stop).
     pub fn cancel(self: *Threads, idx: usize) bool {
         const t = &self.items.items[idx];
@@ -836,7 +939,7 @@ test "threads: transcripts are isolated and active status follows the active thr
     try std.testing.expectEqual(Status.err, ts.activeStatus());
 }
 
-test "threads: switching away cancels streaming and freezes the transcript" {
+test "threads: background selection preserves streams and explicit cancel freezes the transcript" {
     const alloc = std.testing.allocator;
     var ts: Threads = .{};
     defer ts.deinit(alloc);
@@ -849,9 +952,12 @@ test "threads: switching away cancels streaming and freezes the transcript" {
     try std.testing.expect(try ts.applyDelta(alloc, a, "AAA"));
     try std.testing.expectEqual(Status.streaming, ts.activeStatus());
 
-    // Switch to B: A is cancelled and marked so late events are dropped.
+    // Switch to B: A stays live. Explicit cancel then freezes only A.
     const r = ts.select(b);
-    try std.testing.expect(r.cancelled);
+    try std.testing.expect(!r.cancelled);
+    try std.testing.expectEqual(Status.streaming, ts.items.items[a].status);
+    try std.testing.expectEqual(@as(usize, 1), ts.streamingCount());
+    try std.testing.expect(ts.cancel(a));
     try std.testing.expectEqual(@as(usize, 1), ts.active);
     try std.testing.expectEqual(Status.cancelled, ts.items.items[a].status);
     try std.testing.expect(ts.items.items[a].cancel_requested);
@@ -874,8 +980,9 @@ test "threads: switching away cancels streaming and freezes the transcript" {
 
     // Switching back shows A's frozen transcript with cancelled status.
     const back = ts.select(a);
-    try std.testing.expect(back.cancelled); // B was streaming, so this cancels B
-    try std.testing.expectEqual(Status.cancelled, ts.items.items[b].status);
+    try std.testing.expect(!back.cancelled);
+    try std.testing.expectEqual(Status.streaming, ts.items.items[b].status);
+    try std.testing.expect(!ts.items.items[b].cancel_requested);
     try std.testing.expectEqual(Status.cancelled, ts.activeStatus());
     try std.testing.expectEqualStrings("AAA", ts.items.items[a].messages.items[1].text);
     try std.testing.expectEqual(@as(usize, 2), ts.items.items[a].messages.items.len);
@@ -1045,13 +1152,13 @@ fn validFocusState(open: bool, focus: Focus) bool {
     // from the editor (non-modal dock) or own a rail/prompt focus.
     if (!open) return focus == .editor;
     return switch (focus) {
-        .editor, .rail, .prompt => true,
+        .editor, .rail, .prompt, .approval => true,
     };
 }
 
 test "property: focus transitions never produce an invalid state" {
     for ([_]bool{ false, true }) |open| {
-        for ([_]Focus{ .editor, .rail, .prompt }) |focus| {
+        for ([_]Focus{ .editor, .rail, .prompt, .approval }) |focus| {
             for ([_]bool{ false, true }) |narrow| {
                 const toggled = toggleRail(open, focus);
                 try std.testing.expect(validFocusState(toggled.open, toggled.focus));
@@ -1130,4 +1237,73 @@ test "threads: cancelling tool cards is display-only and idempotent" {
     ts.cancelRunningTools(0);
     try std.testing.expectEqual(ToolStatus.cancelled, ts.items.items[0].messages.items[1].tool_status);
     try std.testing.expectEqual(ToolStatus.ok, ts.items.items[0].messages.items[2].tool_status);
+}
+
+test "threads parallel: selecting B preserves A and explicit cancel only freezes its owner" {
+    const a = std.testing.allocator;
+    var threads = Threads{};
+    defer threads.deinit(a);
+    const first = try threads.create(a);
+    const second = try threads.create(a);
+    try threads.appendUser(a, first, "A", "A");
+    try threads.beginAssistant(a, first);
+    threads.markStreaming(a, first);
+    try std.testing.expect(try threads.applyDelta(a, first, "A_START"));
+    try std.testing.expect(!threads.select(second).cancelled);
+    try std.testing.expectEqual(Status.streaming, threads.items.items[first].status);
+    try threads.appendUser(a, second, "B", "B");
+    try threads.beginAssistant(a, second);
+    threads.markStreaming(a, second);
+    try std.testing.expectEqual(@as(usize, 2), threads.streamingCount());
+    try std.testing.expect(try threads.applyDelta(a, first, "_FINISH"));
+    try std.testing.expect(threads.cancel(second));
+    try std.testing.expect(!try threads.applyDelta(a, second, "LATE_B"));
+    threads.finish(first);
+    try std.testing.expectEqualStrings("A_START_FINISH", threads.items.items[first].messages.items[1].text);
+    try std.testing.expectEqualStrings("", threads.items.items[second].messages.items[1].text);
+    try std.testing.expectEqual(Status.cancelled, threads.items.items[second].status);
+}
+
+test "ACP tool patches keep a bounded card per ID and never leak into builtin history" {
+    const alloc = std.testing.allocator;
+    var threads: Threads = .{};
+    defer threads.deinit(alloc);
+    const idx = try threads.create(alloc);
+    const t = &threads.items.items[idx];
+    try threads.appendUser(alloc, idx, "go", "go");
+    threads.markStreaming(alloc, idx);
+    try threads.beginAssistant(alloc, idx);
+    var patch: @import("acp.zig").ToolUpdate = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .id = "first",
+        .title = "Bash",
+        .status = .running,
+        .args = "pwd",
+        .output = null,
+    };
+    defer patch.arena.deinit();
+    try threads.applyAcpTool(alloc, idx, patch);
+    patch.title = null;
+    patch.args = null;
+    for (0..20) |_| try threads.applyAcpTool(alloc, idx, patch);
+    try std.testing.expect(try threads.applyDelta(alloc, idx, "after card"));
+    patch.status = .ok;
+    patch.output = "line one\nline two";
+    try threads.applyAcpTool(alloc, idx, patch);
+    try std.testing.expectEqual(@as(usize, 3), t.messages.items.len);
+    try std.testing.expectEqualStrings("Bash", t.messages.items[1].tool_name.?);
+    try std.testing.expectEqualStrings("pwd", t.messages.items[1].tool_args.?);
+    try std.testing.expectEqual(ToolStatus.ok, t.messages.items[1].tool_status);
+    try std.testing.expectEqualStrings("line one\nline two", t.messages.items[1].api_text);
+    patch.output = null;
+    for (0..70) |i| {
+        var buf: [20]u8 = undefined;
+        patch.id = try std.fmt.bufPrint(&buf, "other-{d}", .{i});
+        try threads.applyAcpTool(alloc, idx, patch);
+    }
+    try std.testing.expectEqual(@as(usize, 66), t.messages.items.len);
+    const wire = try @import("turn.zig").buildMessages(alloc, t.messages.items, null);
+    defer alloc.free(wire);
+    try std.testing.expectEqual(@as(usize, 2), wire.len);
+    try std.testing.expectEqualStrings("after card", wire[1].content);
 }

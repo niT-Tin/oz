@@ -7,6 +7,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
+const prompt_edit = @import("../ai/prompt.zig");
 const buffer = @import("../buffer/root.zig");
 const theme = @import("../theme.zig");
 const ai = @import("../ai/root.zig");
@@ -19,10 +20,14 @@ const animation = @import("animation.zig");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const ws = ai.workspace;
+const history = @import("../ai/history.zig");
 const tool_job = @import("tool_job.zig");
 const app_agent_edit = @import("agent_edit_ui.zig");
 const app_agent_terminal = @import("agent_terminal.zig");
 const terminal_tool = @import("../ai/terminal_tool.zig");
+const term = @import("../term.zig");
+const AcpAction = @import("hints.zig").AcpAction;
+const permissions = @import("../ai/permissions.zig");
 
 pub const Status = ws.Status;
 pub const Role = ws.Role;
@@ -35,9 +40,12 @@ pub const WorkboxTab = ws.WorkboxTab;
 /// metrics are per thread: no cross-thread contamination), but kept here so
 /// the pure workspace model stays UI/worker independent.
 pub const ToolThreadState = struct {
-    /// Captured when a user turn starts. Follow-ups keep using the same
-    /// workspace root even if the visible workspace switched meanwhile.
-    acp_permission: ?[]u8 = null,
+    acp_permission: ?permissions.Review = null,
+    permission_serial: u64 = 0,
+    permission_scroll: usize = 0,
+    terminal: app_agent_terminal.Session = .{},
+    approval_mode: permissions.Mode = .manual,
+    /// Captured when a user turn starts, shared with its follow-ups.
     root: ?[]u8 = null,
     /// Tool batches started in this user turn (agent.max_tool_rounds).
     rounds: u16 = 0,
@@ -64,7 +72,7 @@ pub const ToolThreadState = struct {
     metrics: agent.Metrics = .{},
 
     fn deinit(self: *ToolThreadState, alloc: std.mem.Allocator) void {
-        if (self.acp_permission) |v| alloc.free(v);
+        if (self.acp_permission) |v| alloc.free(v.description);
         if (self.root) |r| alloc.free(r);
         if (self.note) |n| alloc.free(n);
         self.metrics.deinit(alloc);
@@ -85,11 +93,12 @@ pub const ChartCache = struct {
     }
 };
 
-/// Session-wide AI state. Deliberately NOT per workspace: closing the rail
-/// keeps every thread, switching workspaces keeps the same list. Not
-/// persisted to disk.
+/// Live clients and approvals stay process-local. Journal discovery is
+/// scoped to the current workspace root.
 pub const Session = struct {
+    browsing_root: ?[]u8 = null,
     config: ?ai.config.Config = null,
+    thread_configs: std.ArrayList(?ai.config.Config) = .empty,
     threads: ws.Threads = .{},
     /// One transport client per thread (parallel to `threads.items`); a
     /// thread's own client is what keeps late deltas out of another thread's
@@ -101,12 +110,16 @@ pub const Session = struct {
     tool_jobs: std.ArrayList(?*tool_job.Job) = .empty,
     chart_cache: ChartCache = .{},
     rail_open: bool = false,
+    threads_expanded: bool = false,
+    /// A temporarily hidden navigator returns when the coding rail closes.
+    rail_restore_navigator: bool = false,
     agent_focus: bool = false,
     rail_width: ?u32 = null,
     focus_rail_width: ?u32 = null,
     rail_resizing: bool = false,
     focus_restore_filetree: ?bool = null,
     focus: Focus = .editor,
+    before_approval: Focus = .prompt,
     tab: WorkboxTab = .chat,
     /// Thread-list cursor (may differ from `threads.active` until Enter).
     thread_cursor: usize = 0,
@@ -123,8 +136,31 @@ pub const Session = struct {
 fn syncAiSidecars(self: *App) !void {
     const n = self.ai.threads.items.items.len;
     while (self.ai.clients.items.len < n) try self.ai.clients.append(self.alloc, null);
+    while (self.ai.thread_configs.items.len < n) try self.ai.thread_configs.append(self.alloc, null);
     while (self.ai.tool_states.items.len < n) try self.ai.tool_states.append(self.alloc, .{});
     while (self.ai.tool_jobs.items.len < n) try self.ai.tool_jobs.append(self.alloc, null);
+}
+
+/// Reserve all parallel storage before publishing a new thread. An allocation
+/// failure cannot leave half-created sidecars pointing at somebody else's job.
+fn createAiThread(self: *App) !usize {
+    try syncAiSidecars(self);
+    try self.ai.clients.ensureUnusedCapacity(self.alloc, 1);
+    try self.ai.thread_configs.ensureUnusedCapacity(self.alloc, 1);
+    try self.ai.tool_states.ensureUnusedCapacity(self.alloc, 1);
+    try self.ai.tool_jobs.ensureUnusedCapacity(self.alloc, 1);
+    const root = try self.currentRootDir();
+    errdefer self.alloc.free(root);
+    const idx = try self.ai.threads.create(self.alloc);
+    const thread = &self.ai.threads.items.items[idx];
+    thread.key = history.newKey(self.io);
+    thread.created_ms = history.now(self.io);
+    thread.root = root;
+    self.ai.clients.appendAssumeCapacity(null);
+    self.ai.thread_configs.appendAssumeCapacity(null);
+    self.ai.tool_states.appendAssumeCapacity(.{});
+    self.ai.tool_jobs.appendAssumeCapacity(null);
+    return idx;
 }
 
 fn toolState(self: *App, idx: usize) ?*ToolThreadState {
@@ -180,8 +216,10 @@ fn cancelClient(self: *App, idx: usize) void {
         if (self.ai.clients.items[idx]) |c| c.requestCancel();
     }
     if (toolState(self, idx)) |st| {
+        self.ai.threads.items.items[idx].acp_turn_grant = null;
+        leaveApproval(self, idx);
         if (st.acp_permission) |v| {
-            self.alloc.free(v);
+            self.alloc.free(v.description);
             st.acp_permission = null;
         }
         st.generation +%= 1;
@@ -201,9 +239,11 @@ fn cancelClient(self: *App, idx: usize) void {
 
 fn resetToolTurn(self: *App, idx: usize) void {
     const st = toolState(self, idx) orelse return;
+    st.generation +%= 1;
+    self.ai.threads.items.items[idx].acp_turn_grant = null;
     st.rounds = 0;
     st.calls = 0;
-    st.limits = if (self.ai.config) |cfg| cfg.tool_limits else .{};
+    st.limits = if (threadConfig(self, idx)) |cfg| cfg.tool_limits else .{};
     st.active = false;
     st.stream_done = false;
     st.pending_followup = false;
@@ -216,32 +256,84 @@ fn resetToolTurn(self: *App, idx: usize) void {
     }
 }
 
-/// Create the first thread lazily (the rail may never be opened).
+const local_only_notice = "Local history restored. The backend starts a new session.";
+
+pub fn saveHistory(self: *App, idx: usize, changed_from: ?usize) void {
+    if (idx >= self.ai.threads.items.items.len) return;
+    const t = &self.ai.threads.items.items[idx];
+    if (t.subject == null or t.root == null) return;
+    const cfg = threadConfig(self, idx) orelse return;
+    const base = (history.directory(self.alloc, self.env_map) catch return) orelse return;
+    defer self.alloc.free(base);
+    history.save(self.alloc, self.io, base, t, cfg, changed_from) catch |err| {
+        var buf: [128]u8 = undefined;
+        setToolNote(self, idx, std.fmt.bufPrint(&buf, "History could not be saved ({s})", .{@errorName(err)}) catch "History could not be saved");
+    };
+}
+
+fn restoreRoot(self: *App, root: []const u8) !?usize {
+    for (self.ai.threads.items.items, 0..) |t, i| {
+        if (t.root) |owner| if (std.mem.eql(u8, owner, root)) return i;
+    }
+    const base = (try history.directory(self.alloc, self.env_map)) orelse return null;
+    defer self.alloc.free(base);
+    try aiLoadConfig(self);
+    const restored = try history.recent(self.alloc, self.io, base, root, &self.ai.config.?);
+    defer self.alloc.free(restored);
+    var moved: usize = 0;
+    defer for (restored[moved..]) |*item| item.deinit(self.alloc);
+    const first = self.ai.threads.items.items.len;
+    for (restored) |*item| {
+        const idx = try createAiThread(self);
+        const t = &self.ai.threads.items.items[idx];
+        self.alloc.free(item.thread.title);
+        item.thread.title = t.title;
+        item.thread.id = t.id;
+        self.alloc.free(t.root.?);
+        t.* = item.thread;
+        self.ai.thread_configs.items[idx] = item.cfg;
+        moved += 1;
+        if (item.cfg.acp_command != null) {
+            setToolNote(self, idx, if (t.acp_local_only or t.acp_session == null) local_only_notice else "Local history restored. Backend reconnects on send.");
+        }
+    }
+    if (moved == 0) return null;
+    self.ai.threads_expanded = true;
+    self.ai.focus = .rail;
+    return first;
+}
+
 pub fn ensureAi(self: *App) !void {
     try syncAiSidecars(self);
-    if (self.ai.threads.items.items.len == 0) {
-        try self.ai.clients.append(self.alloc, null);
-        errdefer _ = self.ai.clients.pop();
-        try self.ai.tool_states.append(self.alloc, .{});
-        errdefer _ = self.ai.tool_states.pop();
-        try self.ai.tool_jobs.append(self.alloc, null);
-        const idx = self.ai.threads.create(self.alloc) catch |e| {
-            _ = self.ai.tool_jobs.pop();
-            return e;
-        };
-        self.ai.threads.active = idx;
-        self.ai.thread_cursor = idx;
-        self.ai.thread_top = 0;
-        try syncAiSidecars(self);
-    }
-    if (self.ai.thread_cursor >= self.ai.threads.items.items.len) {
-        self.ai.thread_cursor = self.ai.threads.items.items.len - 1;
-    }
+    const root = try self.currentRootDir();
+    defer self.alloc.free(root);
+    if (self.ai.browsing_root) |prev| if (std.mem.eql(u8, root, prev)) return;
+    const owned = try self.alloc.dupe(u8, root);
+    errdefer self.alloc.free(owned);
+    var load_err: ?anyerror = null;
+    const restored = restoreRoot(self, root) catch |err| blk: {
+        load_err = err;
+        break :blk null;
+    };
+    const idx = restored orelse try createAiThread(self);
+    _ = self.ai.threads.select(idx);
+    self.ai.thread_cursor = idx;
+    self.ai.thread_top = idx;
+    if (self.ai.browsing_root) |prev| self.alloc.free(prev);
+    self.ai.browsing_root = owned;
+    if (load_err) |err| aiSetThreadErrorFmt(self, idx, "history: {s}", .{@errorName(err)});
+}
+
+fn railMetrics(self: *App, rows: u32) ws.Metrics {
+    return if (self.ai.threads_expanded or self.ai.agent_focus)
+        ws.metrics(rows, self.ai.tab)
+    else
+        ws.compactMetrics(rows, self.ai.tab);
 }
 
 fn threadVisibleRows(self: *App) u32 {
     const rows = self.vx.window().height -| app_mod.status_row_count;
-    return ws.metrics(rows, self.ai.tab).thread_rows;
+    return railMetrics(self, rows).thread_rows;
 }
 
 fn ensureThreadVisible(self: *App) void {
@@ -282,9 +374,16 @@ pub fn toggleAiFocus(self: *App) !void {
     self.ai.rail_pending_leader = false;
     if (self.ai.agent_focus) {
         clearAgentFocus(self, true);
+        self.ai.threads_expanded = false;
+        prepareAiRail(self);
     } else {
-        self.ai.focus_restore_filetree = self.filetree_active;
+        const was_navigator = self.filetree_active;
+        const restore_navigator = self.ai.rail_restore_navigator;
         if (!self.filetree_active) try self.toggleFiletree();
+        // toggleFiletree is also a user entry that resets auxiliary intent;
+        // this automatic icon rail must preserve the coding-mode snapshot.
+        self.ai.focus_restore_filetree = was_navigator;
+        self.ai.rail_restore_navigator = restore_navigator;
         self.ai.agent_focus = true;
         self.focus = .buffer;
     }
@@ -296,6 +395,20 @@ pub fn toggleAiFocus(self: *App) !void {
     aiLoadConfig(self) catch {};
 }
 
+pub fn prepareAiRail(self: *App) void {
+    if (!self.ai.rail_open) self.ai.threads_expanded = false;
+    if (self.ai.agent_focus) return;
+    if (self.filetree_active) self.ai.rail_restore_navigator = true;
+    self.filetree_active = false;
+    self.navigator_peek = false;
+    self.focus = .buffer;
+}
+
+fn restoreNavigator(self: *App) void {
+    if (self.ai.rail_restore_navigator) self.filetree_active = true;
+    self.ai.rail_restore_navigator = false;
+}
+
 /// `<leader>a`: toggle the rail. Opening focuses the prompt; closing returns
 /// focus to the editor. See `ai.workspace.toggleRail` for the policy.
 pub fn toggleAiPanel(self: *App) !void {
@@ -304,6 +417,8 @@ pub fn toggleAiPanel(self: *App) !void {
     self.ai.rail_open = state.open;
     self.ai.focus = state.focus;
     if (state.open) {
+        self.ai.threads_expanded = false;
+        prepareAiRail(self);
         try ensureAi(self);
         self.ai.tab = .chat;
         self.ai.thread_cursor = self.ai.threads.active;
@@ -321,6 +436,7 @@ pub fn toggleAiPanel(self: *App) !void {
         }
     } else {
         clearAgentFocus(self, true);
+        restoreNavigator(self);
     }
 }
 
@@ -328,8 +444,10 @@ pub fn toggleAiPanel(self: *App) !void {
 /// list. Opens the rail when closed.
 pub fn focusAiRail(self: *App) !void {
     try ensureAi(self);
+    prepareAiRail(self);
     self.navigator_peek = false;
     self.ai.rail_pending_leader = false;
+    self.ai.threads_expanded = true;
     const state = ws.focusRail();
     self.ai.rail_open = state.open;
     self.ai.focus = state.focus;
@@ -341,33 +459,25 @@ pub fn focusAiRail(self: *App) !void {
 /// Esc / q from the rail or prompt. Wide mode keeps the rail visible and
 /// returns keys to the editor; the narrow drawer closes.
 fn aiLeaveRail(self: *App) void {
+    self.ai.threads_expanded = false;
     self.ai.rail_pending_leader = false;
     const narrow = aiLayout(self).mode == .drawer;
     const state = ws.leaveRail(self.ai.rail_open, self.ai.focus, narrow);
     self.ai.rail_open = state.open;
     self.ai.focus = state.focus;
-    if (!state.open) clearAgentFocus(self, true);
+    if (!state.open) {
+        clearAgentFocus(self, true);
+        restoreNavigator(self);
+    }
 }
 
-/// Append a new thread, cancel the previously active stream (switching
-/// policy), and attach to the new thread's prompt.
+/// Append an independent thread and attach to its prompt.
 pub fn aiNewThread(self: *App) !void {
     try ensureAi(self);
     self.navigator_peek = false;
-    try self.ai.clients.append(self.alloc, null);
-    errdefer _ = self.ai.clients.pop();
-    try self.ai.tool_states.append(self.alloc, .{});
-    errdefer _ = self.ai.tool_states.pop();
-    try self.ai.tool_jobs.append(self.alloc, null);
-    const idx = self.ai.threads.create(self.alloc) catch |e| {
-        _ = self.ai.tool_jobs.pop();
-        return e;
-    };
-    const res = self.ai.threads.select(idx);
-    if (res.cancelled) cancelClient(self, res.prev);
-    // M3b3: a pending approval survives (hidden); a running command is killed
-    // when its thread is left, so no result lands in an unwatched thread.
-    app_agent_terminal.leaveThread(self, res.prev);
+    const idx = try createAiThread(self);
+    _ = self.ai.threads.select(idx);
+    // Switching changes the visible draft, not background work.
     self.ai.thread_cursor = idx;
     self.ai.tab = .chat;
     self.ai.focus = .prompt;
@@ -384,9 +494,7 @@ fn selectThreadAtCursor(self: *App) void {
 pub fn aiSelectThread(self: *App, idx: usize) void {
     if (idx >= self.ai.threads.items.items.len) return;
     self.navigator_peek = false;
-    const res = self.ai.threads.select(idx);
-    if (res.cancelled) cancelClient(self, res.prev);
-    app_agent_terminal.leaveThread(self, res.prev);
+    _ = self.ai.threads.select(idx);
     self.ai.thread_cursor = idx;
     self.ai.focus = .prompt;
     self.ai.tab = .chat;
@@ -398,6 +506,7 @@ pub fn aiSelectThread(self: *App, idx: usize) void {
 /// attaches to the active thread and moves keyboard focus to its input row.
 pub fn aiFocusPrompt(self: *App) !void {
     try ensureAi(self);
+    prepareAiRail(self);
     self.navigator_peek = false;
     self.ai.rail_open = true;
     self.ai.focus = .prompt;
@@ -409,6 +518,7 @@ pub fn aiFocusPrompt(self: *App) !void {
 
 /// Switch the Workbox tab (same method the rail's c/d/t/r keys use).
 pub fn aiSetWorkboxTab(self: *App, tab: WorkboxTab) void {
+    if (self.ai.focus == .approval or (self.ai.focus == .prompt and tab != .chat)) self.ai.focus = .rail;
     self.ai.tab = tab;
 }
 
@@ -425,6 +535,7 @@ pub fn aiToggleToolCard(self: *App, msg_index: usize) void {
 
 fn moveThreadCursor(self: *App, delta: i32) void {
     if (self.ai.threads.items.items.len == 0) return;
+    self.ai.threads_expanded = true;
     var idx: i32 = @intCast(@min(self.ai.thread_cursor, self.ai.threads.items.items.len - 1));
     idx += delta;
     if (idx < 0) idx = 0;
@@ -432,10 +543,6 @@ fn moveThreadCursor(self: *App, delta: i32) void {
     if (idx > max) idx = max;
     self.ai.thread_cursor = @intCast(idx);
     ensureThreadVisible(self);
-}
-
-fn setWorkboxTab(self: *App, tab: WorkboxTab) void {
-    self.ai.tab = tab;
 }
 
 fn cycleWorkboxTab(self: *App, delta: i32) void {
@@ -498,6 +605,7 @@ pub fn aiStreaming(self: *App) bool {
 }
 
 pub fn deinitAi(self: *App) void {
+    app_agent_terminal.deinitAgentTerminal(self);
     for (self.ai.clients.items) |maybe| {
         if (maybe) |c| c.requestCancel();
     }
@@ -520,20 +628,187 @@ pub fn deinitAi(self: *App) void {
     self.ai.clients.deinit(self.alloc);
     self.ai.tool_states.deinit(self.alloc);
     self.ai.tool_jobs.deinit(self.alloc);
+    if (self.ai.browsing_root) |root| self.alloc.free(root);
     self.ai.threads.deinit(self.alloc);
+    for (self.ai.thread_configs.items) |*slot| if (slot.*) |*cfg| cfg.deinit(self.alloc);
+    self.ai.thread_configs.deinit(self.alloc);
     if (self.ai.config) |*cfg| cfg.deinit(self.alloc);
     self.ai.config = null;
+}
+
+fn threadConfig(self: *App, idx: usize) ?*const ai.config.Config {
+    if (idx < self.ai.thread_configs.items.len) {
+        if (self.ai.thread_configs.items[idx]) |*cfg| return cfg;
+    }
+    if (self.ai.config) |*cfg| return cfg;
+    return null;
+}
+
+fn ensureThreadConfig(self: *App, idx: usize) !*ai.config.Config {
+    try aiLoadConfig(self);
+    try syncAiSidecars(self);
+    if (idx >= self.ai.thread_configs.items.len) return error.IndexOutOfRange;
+    const slot = &self.ai.thread_configs.items[idx];
+    if (slot.* == null) slot.* = try self.ai.config.?.clone(self.alloc);
+    return &slot.*.?;
+}
+
+fn configChangeBusy(self: *App, idx: usize) bool {
+    const t = &self.ai.threads.items.items[idx];
+    if (t.status == .streaming) return true;
+    if (idx < self.ai.clients.items.len) if (self.ai.clients.items[idx]) |c| {
+        if (c.isRunning() or c.hasEvents()) return true;
+    };
+    if (toolState(self, idx)) |st| if (st.active or st.pending_followup or st.acp_permission != null) return true;
+    if (app_agent_terminal.blocksFollowup(self, idx)) return true;
+    if (self.agent_edit.pending) |pending| if (pending.thread_index == idx) return true;
+    return false;
+}
+
+fn dropThreadClient(self: *App, idx: usize) void {
+    if (self.ai.clients.items[idx]) |client| {
+        client.deinit();
+        self.alloc.destroy(client);
+        self.ai.clients.items[idx] = null;
+    }
+}
+
+fn localNote(self: *App, idx: usize, comptime fmt: []const u8, args: anytype) !void {
+    const text = try std.fmt.allocPrint(self.alloc, fmt, args);
+    defer self.alloc.free(text);
+    setToolNote(self, idx, text);
+    self.ai.tab = .chat;
+    self.ai.threads.items.items[idx].auto_scroll = true;
+}
+
+fn handleLocalCommand(self: *App, idx: usize) !bool {
+    const input = std.mem.trim(u8, self.ai.threads.items.items[idx].input.items, " \t\r\n");
+    if (input.len == 0 or input[0] != '/') return false;
+    const owned = try self.alloc.dupe(u8, input);
+    defer self.alloc.free(owned);
+    // Clear before an action that can append/reallocate the thread list.
+    self.ai.threads.items.items[idx].clearInput();
+    const end = std.mem.indexOfAny(u8, owned, " \t") orelse owned.len;
+    const command = owned[1..end];
+    const argument = std.mem.trim(u8, owned[end..], " \t");
+    if (std.mem.eql(u8, command, "threads")) {
+        self.ai.threads_expanded = true;
+        self.ai.focus = .rail;
+        self.ai.thread_cursor = idx;
+        ensureThreadVisible(self);
+    } else if (std.mem.eql(u8, command, "thread")) {
+        const n = self.ai.threads.items.items.len;
+        var target: ?usize = null;
+        if (std.mem.eql(u8, argument, "next")) target = (idx + 1) % n else if (std.mem.eql(u8, argument, "prev")) target = (idx + n - 1) % n else {
+            const id = std.fmt.parseInt(u64, argument, 10) catch 0;
+            for (self.ai.threads.items.items, 0..) |t, i| if (t.id == id or std.mem.eql(u8, argument, &t.key)) {
+                target = i;
+                break;
+            };
+        }
+        if (target) |i| self.aiSelectThread(i) else try localNote(self, idx, "thread: use an existing id, next or prev", .{});
+    } else if (std.mem.eql(u8, command, "new")) {
+        try self.aiNewThread();
+        if (argument.len > 0) try selectAgentProfile(self, self.ai.threads.active, argument);
+    } else if (std.mem.eql(u8, command, "model")) {
+        if (configChangeBusy(self, idx)) {
+            try localNote(self, idx, "model: current thread is busy; stop or resolve its pending review first", .{});
+        } else {
+            const cfg = try ensureThreadConfig(self, idx);
+            if (cfg.acp_command != null) {
+                try localNote(self, idx, "model: ACP models are configured by the selected harness; /agent selects a backend", .{});
+            } else if (argument.len == 0) {
+                try localNote(self, idx, "model: {s}", .{cfg.model});
+            } else if (!ai.config.validModelName(argument)) {
+                try localNote(self, idx, "model: expected a single model id (max 256 bytes)", .{});
+            } else {
+                const model = try self.alloc.dupe(u8, argument);
+                self.alloc.free(cfg.model);
+                cfg.model = model;
+                saveHistory(self, idx, null);
+                try localNote(self, idx, "model: {s}", .{cfg.model});
+            }
+        }
+    } else if (std.mem.eql(u8, command, "auto") or std.mem.eql(u8, command, "manual")) {
+        const state = toolState(self, idx) orelse return true;
+        self.ai.threads.items.items[idx].acp_turn_grant = null;
+        state.approval_mode = if (std.mem.eql(u8, command, "auto")) .auto else .manual;
+        try localNote(self, idx, "approvals: {s}; edits, deletes, overwrites and unknown commands require review", .{@tagName(state.approval_mode)});
+        if (state.approval_mode == .auto) {
+            if (state.acp_permission) |review| {
+                if (review.read_only and review.allow_once) {
+                    resolveAcp(self, idx, true);
+                }
+            }
+            if (!app_agent_terminal.runningFor(self, idx)) {
+                if (app_agent_terminal.visiblePending(self)) |pending| {
+                    if (permissions.readOnlyCommand(pending.command)) resolveTerminalDecision(self, app_agent_terminal.allowForThread(self, idx));
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, command, "agent")) {
+        try selectAgentProfile(self, idx, argument);
+    } else {
+        try localNote(self, idx, "commands: /auto; /manual; /agent builtin|codex|kimi|deepseek|default; /agent acp <JSON argv>; /model <id>; /new; /thread <id>|next|prev; /threads; Ctrl-PageUp/Down", .{});
+    }
+    return true;
+}
+
+fn selectAgentProfile(self: *App, idx: usize, argument: []const u8) !void {
+    if (argument.len == 0) return localNote(self, idx, "agent: builtin, codex, kimi, deepseek, default, or acp <JSON argv>", .{});
+    if (configChangeBusy(self, idx)) return localNote(self, idx, "agent: current thread is busy; stop or resolve its pending review first", .{});
+    const end = std.mem.indexOfAny(u8, argument, " \t") orelse argument.len;
+    const name = argument[0..end];
+    const rest = std.mem.trim(u8, argument[end..], " \t");
+    var next_cfg = ai.config.forAgent(self.alloc, self.env_map, name, rest) catch |err| {
+        try localNote(self, idx, "agent: {s}; configuration unchanged", .{@errorName(err)});
+        return;
+    };
+    syncAiSidecars(self) catch |err| {
+        next_cfg.deinit(self.alloc);
+        return err;
+    };
+    self.ai.threads.items.items[idx].acp_turn_grant = null;
+    dropThreadClient(self, idx); // an idle old ACP connection cannot survive a backend switch
+    if (self.ai.thread_configs.items[idx]) |*old| old.deinit(self.alloc);
+    self.ai.thread_configs.items[idx] = next_cfg;
+    const thread = &self.ai.threads.items.items[idx];
+    if (thread.acp_session) |sid| self.alloc.free(sid);
+    thread.acp_session = null;
+    thread.acp_local_only = false;
+    saveHistory(self, idx, null);
+    try localNote(self, idx, "agent: {s} · {s}", .{ name, next_cfg.model });
 }
 
 // ---- input ----
 
 pub fn handleAiKey(self: *App, key: vaxis.Key) !void {
+    if (ai.panel.threadStep(key)) |step| {
+        self.pending_window = false;
+        const n = self.ai.threads.items.items.len;
+        if (n > 0) self.aiSelectThread(if (step < 0) (self.ai.threads.active + n - 1) % n else (self.ai.threads.active + 1) % n);
+        return;
+    }
+    // Terminal layouts are global controls, also reachable from a prompt.
+    if (term.supported and key.mods.alt and !key.mods.ctrl and !key.mods.super) switch (key.codepoint) {
+        'r' => return self.toggleTerm(.floating),
+        'w' => return self.toggleTerm(.bottom),
+        'e' => return self.toggleTerm(.right),
+        else => {},
+    };
     if (self.pending_window) {
         self.pending_window = false;
         switch (key.codepoint) {
             '<' => self.resizeAiRail(-4),
             '>' => self.resizeAiRail(4),
             '=' => self.resizeAiRail(null),
+            'h', 'j', 'k', 'l', 'w' => {
+                aiLeaveRail(self);
+                self.focus = .buffer;
+                self.navigator_peek = false;
+            },
+            'a' => if (self.ai.focus == .rail) selectThreadAtCursor(self) else try self.focusAiRail(),
+            'A' => try self.toggleAiFocus(),
             else => {},
         }
         return;
@@ -542,13 +817,41 @@ pub fn handleAiKey(self: *App, key: vaxis.Key) !void {
         self.pending_window = true;
         return;
     }
-    if (toolState(self, self.ai.threads.active)) |st| {
-        if (st.acp_permission != null and !key.mods.ctrl and !key.mods.alt and !key.mods.super and (key.codepoint == 'a' or key.codepoint == 'r')) {
-            decideAcpPermission(self, key.codepoint == 'a');
-            return;
-        }
-    }
     switch (self.ai.focus) {
+        .approval => {
+            const idx = self.ai.threads.active;
+            const st = toolState(self, idx) orelse return;
+            if (key.codepoint == vaxis.Key.escape) return leaveApproval(self, idx);
+            if (key.codepoint == 'c' and key.mods.ctrl) return aiCancel(self);
+            if (key.mods.ctrl or key.mods.alt or key.mods.super or key.mods.meta or key.mods.hyper) return;
+            const ch = if (key.text) |txt| (if (txt.len == 1) txt[0] else key.codepoint) else key.codepoint;
+            if (self.ai.rail_pending_leader) {
+                self.ai.rail_pending_leader = false;
+                if (ch == 'j') self.beginHintMode();
+                return;
+            }
+            switch (ch) {
+                ' ' => {
+                    self.ai.rail_pending_leader = true;
+                    return;
+                },
+                'j', vaxis.Key.down => {
+                    st.permission_scroll +|= 1;
+                    return;
+                },
+                'k', vaxis.Key.up => {
+                    st.permission_scroll -|= 1;
+                    return;
+                },
+                else => {},
+            }
+            aiAcpAction(self, .{ .thread = idx, .serial = st.permission_serial, .choice = switch (ch) {
+                'a' => .once,
+                'A' => .turn,
+                'r' => .reject,
+                else => return,
+            } });
+        },
         .editor => {},
         .rail => try handleAiRailKey(self, key),
         .prompt => try handleAiPromptKey(self, key),
@@ -564,6 +867,7 @@ fn handleAiPromptKey(self: *App, key: vaxis.Key) !void {
         .cancel => aiCancel(self),
         .new_thread => try aiNewThread(self),
         .focus_rail => {
+            self.ai.threads_expanded = true;
             self.ai.focus = ws.fromPromptTab();
             self.ai.thread_cursor = self.ai.threads.active;
             ensureThreadVisible(self);
@@ -572,17 +876,8 @@ fn handleAiPromptKey(self: *App, key: vaxis.Key) !void {
         .scroll_down => aiScroll(self, 1),
         .page_up => aiScroll(self, -@as(i64, @intCast(@max(t.view_rows, 1)))),
         .page_down => aiScroll(self, @as(i64, @intCast(@max(t.view_rows, 1)))),
-        .backspace => {
-            if (t.input.items.len > 0) {
-                const cut = buffer.utf8.prevBoundary(t.input.items, t.input.items.len);
-                t.input.shrinkRetainingCapacity(cut);
-            }
-        },
-        .text => if (key.text) |text| {
-            // key.text is one complete UTF-8 sequence (vaxis reports text
-            // per key event); appending it verbatim can never split bytes.
-            try t.input.appendSlice(self.alloc, text);
-        },
+        .edit => |op| try prompt_edit.edit(t, self.alloc, op),
+        .text => try prompt_edit.insert(t, self.alloc, key.text.?),
         .ignore => {},
     }
 }
@@ -614,10 +909,10 @@ fn handleAiRailKey(self: *App, key: vaxis.Key) !void {
         .down => moveThreadCursor(self, 1),
         .select_thread => selectThreadAtCursor(self),
         .new_thread => try aiNewThread(self),
-        .tab_chat => setWorkboxTab(self, .chat),
-        .tab_changes => setWorkboxTab(self, .changes),
-        .tab_tools => setWorkboxTab(self, .tools),
-        .tab_terminal => setWorkboxTab(self, .terminal),
+        .tab_chat => aiSetWorkboxTab(self, .chat),
+        .tab_changes => aiSetWorkboxTab(self, .changes),
+        .tab_tools => aiSetWorkboxTab(self, .tools),
+        .tab_terminal => aiSetWorkboxTab(self, .terminal),
         .tab_next => cycleWorkboxTab(self, 1),
         .tab_prev => cycleWorkboxTab(self, -1),
         .focus_editor => aiLeaveRail(self),
@@ -648,7 +943,7 @@ fn handleAgentTerminalKey(self: *App, key: vaxis.Key) !bool {
         return true;
     }
     if (!pending) return false;
-    if (app_agent_terminal.anyJob(self)) return false; // running: only Ctrl+c/cancel
+    if (app_agent_terminal.runningFor(self, self.ai.threads.active)) return false; // running: only Ctrl+c/cancel
     if (key.codepoint == vaxis.Key.enter or key.codepoint == 'a') {
         aiAgentTerminalAllow(self);
         return true;
@@ -664,7 +959,7 @@ fn handleAgentTerminalKey(self: *App, key: vaxis.Key) !bool {
 /// accepts text; the thread list ignores it (no accidental drafts).
 pub fn aiPaste(self: *App, text: []const u8) !void {
     if (self.ai.focus != .prompt or self.ai.threads.items.items.len == 0) return;
-    try self.ai.threads.activeThread().input.appendSlice(self.alloc, text);
+    try prompt_edit.paste(self.ai.threads.activeThread(), self.alloc, text);
 }
 
 /// Mouse wheel over the workbox body: scroll whatever the active tab shows
@@ -721,7 +1016,10 @@ pub fn aiCancel(self: *App) void {
     // worker/follow-up is still live. `cancelClient` freezes running cards
     // and invalidates the job generation.
     const tool_live = if (toolState(self, idx)) |st| st.active or st.pending_followup else false;
-    if (streaming or tool_live) cancelClient(self, idx);
+    if (streaming or tool_live) {
+        cancelClient(self, idx);
+        saveHistory(self, idx, null);
+    }
 }
 
 /// Build the provider request for the active prompt, append the messages,
@@ -746,7 +1044,7 @@ fn buildThreadBody(
     include_tools: bool,
     extra_user: ?[]const u8,
 ) !RequestPlan {
-    const cfg = &(self.ai.config orelse return error.ConfigUnavailable);
+    const cfg = try ensureThreadConfig(self, idx);
     const t = &self.ai.threads.items.items[idx];
     const req_msgs = try turn.buildMessages(self.alloc, t.messages.items, extra_user);
     defer self.alloc.free(req_msgs);
@@ -775,17 +1073,12 @@ fn ensureThreadClient(self: *App, idx: usize) !*ai.client.Client {
 }
 
 /// Start one stream for `idx`. The caller has already appended any user /
-/// assistant messages; this only cancels other live work, starts the
-/// worker, and flips the thread to streaming.
+/// assistant messages; this starts its independent
+/// worker and flips this thread to streaming.
 fn startThreadRequest(self: *App, idx: usize, plan: *RequestPlan) !void {
-    const cfg = &(self.ai.config orelse return error.ConfigUnavailable);
-    // Exactly one live stream/agent loop at a time (defensive invariant).
-    for (self.ai.threads.items.items, 0..) |_, oi| {
-        if (oi == idx) continue;
-        const streaming = self.ai.threads.cancel(oi);
-        const tool_live = if (toolState(self, oi)) |st| st.active or st.pending_followup else false;
-        if (streaming or tool_live) cancelClient(self, oi);
-    }
+    const cfg = try ensureThreadConfig(self, idx);
+    // Each thread owns its transport and generation; another thread's
+    // stream/tool loop continues while this request starts.
     const client = try ensureThreadClient(self, idx);
     const st_acp = toolState(self, idx);
     const thread_messages = self.ai.threads.items.items[idx].messages.items;
@@ -795,6 +1088,7 @@ fn startThreadRequest(self: *App, idx: usize, plan: *RequestPlan) !void {
         .acp_cwd = cfg.acp_cwd,
         .acp_root = if (st_acp) |s| s.root else null,
         .acp_prompt = acp_prompt,
+        .acp_resume = self.ai.threads.items.items[idx].acp_session,
         .url = plan.url,
         .api_key = cfg.api_key,
         .body = plan.body,
@@ -868,31 +1162,78 @@ fn setStatusMsg(self: *App, text: []const u8) void {
     self.setMsg(copy) catch self.alloc.free(copy);
 }
 
-/// Hint/mouse/keyboard Allow for a staged terminal command. Never called
-/// from the tool protocol path: only an explicit human action reaches this.
-fn decideAcpPermission(self: *App, allow: bool) void {
-    const idx = self.ai.threads.active;
+fn leaveApproval(self: *App, idx: usize) void {
+    if (idx == self.ai.threads.active and self.ai.focus == .approval) {
+        self.ai.rail_pending_leader = false;
+        if (self.ai.before_approval == .editor) aiLeaveRail(self) else self.ai.focus = self.ai.before_approval;
+    }
+}
+
+fn pendingAcp(self: *App, start: usize) ?usize {
+    const states = self.ai.tool_states.items;
+    for (0..states.len) |offset| {
+        const idx = (start + offset) % states.len;
+        if (states[idx].acp_permission != null) return idx;
+    }
+    return null;
+}
+
+// F6 is available in the composer, editor and all workbox tabs. A second
+// F6 moves to the next owner if multiple workers are waiting.
+pub fn aiFocusApproval(self: *App) bool {
+    const start = self.ai.threads.active + @intFromBool(self.ai.focus == .approval);
+    const idx = pendingAcp(self, start) orelse return false;
+    focusAcp(self, idx);
+    return true;
+}
+
+fn focusAcp(self: *App, idx: usize) void {
+    if (self.ai.threads.active != idx) aiSelectThread(self, idx);
+    if (self.ai.focus != .approval) self.ai.before_approval = self.ai.focus;
+    prepareAiRail(self);
+    self.ai.rail_open = true;
+    self.ai.focus = .approval;
+    self.ai.thread_cursor = idx;
+    self.ai.rail_pending_leader = false;
+    self.pending_window = false;
+    ensureThreadVisible(self);
+}
+
+pub fn aiAcpAction(self: *App, action: AcpAction) void {
+    const st = toolState(self, action.thread) orelse return;
+    const review = st.acp_permission orelse return;
+    if (action.serial != st.permission_serial) return;
+    if (action.choice == .focus) return focusAcp(self, action.thread);
+    if (self.ai.focus != .approval or self.ai.threads.active != action.thread) return;
+    const height = self.vx.window().height -| app_mod.status_row_count;
+    if (self.aiLayout().rail_width < 23 or height < 9 or railMetrics(self, height).body_rows == 0) return;
+    if (action.choice == .turn) {
+        if (!review.described or !review.allow_once) {
+            setToolNote(self, action.thread, if (!review.described) "Denied: harness did not describe this operation" else "Denied: harness offered no single-use allow option");
+            self.ai.threads.items.items[action.thread].acp_turn_grant = null;
+            resolveAcp(self, action.thread, false);
+            return;
+        }
+        self.ai.threads.items.items[action.thread].acp_turn_grant = st.generation;
+    }
+    resolveAcp(self, action.thread, action.choice != .reject);
+}
+
+fn resolveAcp(self: *App, idx: usize, allow: bool) void {
     const st = toolState(self, idx) orelse return;
-    const title = st.acp_permission orelse return;
-    self.alloc.free(title);
+    const review = st.acp_permission orelse return;
+    self.alloc.free(review.description);
     st.acp_permission = null;
+    leaveApproval(self, idx);
     if (self.ai.clients.items[idx]) |c| c.decidePermission(allow);
 }
 
 pub fn aiAgentTerminalAllow(self: *App) void {
-    if (toolState(self, self.ai.threads.active)) |st| if (st.acp_permission != null) {
-        decideAcpPermission(self, true);
-        return;
-    };
     resolveTerminalDecision(self, app_agent_terminal.allow(self));
 }
 
 /// Hint/mouse/keyboard Deny for a staged terminal command.
 pub fn aiAgentTerminalDeny(self: *App) void {
-    if (toolState(self, self.ai.threads.active)) |st| if (st.acp_permission != null) {
-        decideAcpPermission(self, false);
-        return;
-    };
     resolveTerminalDecision(self, app_agent_terminal.deny(self));
 }
 
@@ -986,13 +1327,20 @@ pub fn aiSend(self: *App) !void {
     if (self.ai.threads.items.items.len == 0) return;
     const idx = self.ai.threads.active;
     const t = &self.ai.threads.items.items[idx];
+    if (try handleLocalCommand(self, idx)) return;
     if (t.status == .streaming) return;
     const prompt = std.mem.trim(u8, t.input.items, " \t\r\n");
     if (prompt.len == 0) return;
+    const root = try self.currentRootDir();
+    defer self.alloc.free(root);
+    if (t.root) |owner| if (!std.mem.eql(u8, root, owner)) {
+        setToolNote(self, idx, "This conversation belongs to another workspace. Use /new here or return to its project.");
+        return;
+    };
     // M3b3: a terminal approval pauses the conversation until the human
     // allows/denies it (or Ctrl+c cancels). Starting a new turn here would
     // race the decision's follow-up.
-    if (app_agent_terminal.anyPending(self) or app_agent_terminal.anyJob(self)) {
+    if (app_agent_terminal.blocksFollowup(self, idx)) {
         setStatusMsg(self, "resolve the pending terminal command first");
         return;
     }
@@ -1047,14 +1395,17 @@ pub fn aiSend(self: *App) !void {
     // The tool root is captured once per user turn: follow-up rounds keep
     // reading the same workspace even if the visible workspace changes.
     const st = toolState(self, idx) orelse return error.ToolStateUnavailable;
+    const owned_root = try self.alloc.dupe(u8, root);
     if (st.root) |old| self.alloc.free(old);
-    st.root = try self.currentRootDir();
+    st.root = owned_root;
     resetToolTurn(self, idx);
 
     self.ai.threads.appendUser(self.alloc, idx, prompt, api_text) catch |e| {
         aiSetThreadError(self, idx, @errorName(e));
         return e;
     };
+    if (t.subject == null) t.subject = try history.subject(self.alloc, prompt);
+    saveHistory(self, idx, null);
     self.ai.threads.beginAssistant(self.alloc, idx) catch |e| {
         aiSetThreadError(self, idx, @errorName(e));
         return e;
@@ -1065,7 +1416,7 @@ pub fn aiSend(self: *App) !void {
         return e;
     };
 
-    t.input.clearRetainingCapacity();
+    t.clearInput();
     t.scroll = 0;
     t.auto_scroll = true;
 }
@@ -1293,11 +1644,17 @@ fn aiHandleToolCalls(self: *App, idx: usize, calls: []ai.tools.ToolCall) void {
                 freed[i] = true;
             },
             .terminal => {
-                // M3b3: stage for explicit per-command human approval, never
-                // execute on receipt. `stageToolCall` only validates and opens
-                // the Terminal review surface; the process is spawned by
-                // `aiAgentTerminalAllow` after a human allows it.
-                const result = app_agent_terminal.stageToolCall(self, idx, msg_index, call);
+                // Manual is the default. /auto admits only classified reads
+                // through the same staged, generation-checked execution path.
+                var automatic = false;
+                if (st.?.approval_mode == .auto) {
+                    var terminal_args = terminal_tool.parseArgs(self.alloc, call.arguments_json) catch null;
+                    if (terminal_args) |*a| {
+                        automatic = permissions.readOnlyCommand(a.command);
+                        a.deinit(self.alloc);
+                    }
+                }
+                const result = app_agent_terminal.stageToolCallReviewed(self, idx, msg_index, call, !automatic);
                 switch (result) {
                     .staged => |staged| {
                         const text = std.fmt.allocPrint(
@@ -1322,6 +1679,10 @@ fn aiHandleToolCalls(self: *App, idx: usize, calls: []ai.tools.ToolCall) void {
                         // No automatic follow-up: the human decision path
                         // (`drainTerminal`/`aiAgentTerminalDeny`) resumes it.
                         st.?.pending_followup = false;
+                        if (automatic) {
+                            setToolNote(self, idx, "auto-approved read-only terminal command; see Terminal for full command and workspace");
+                            resolveTerminalDecision(self, app_agent_terminal.allowForThread(self, idx));
+                        }
                     },
                     .busy => {
                         const text = "error: another terminal command is already pending; not executed";
@@ -1453,7 +1814,7 @@ fn tryUnsupportedToolText(alloc: std.mem.Allocator, name: []const u8) ?[]u8 {
 }
 
 /// Consume finished tool workers. Results apply only to the exact thread and
-/// loop generation that spawned them; anything else (cancel, thread switch,
+/// loop generation that spawned them; anything else (cancel, generation mismatch,
 /// a stopped loop) is freed without touching a transcript.
 pub fn drainToolJobs(self: *App) !bool {
     var changed = false;
@@ -1513,6 +1874,7 @@ pub fn drainToolJobs(self: *App) !bool {
         slot.* = null;
 
         if (matches) {
+            saveHistory(self, idx, null);
             _ = try maybeFollowup(self, idx);
         }
     }
@@ -1530,22 +1892,45 @@ pub fn drainAi(self: *App) !bool {
         if (idx >= self.ai.threads.items.items.len) continue;
         const t = &self.ai.threads.items.items[idx];
         var saw_terminal = false;
+        var checkpoint = false;
         while (client.pop()) |ev| {
             changed = true;
             switch (ev) {
-                .acp_permission => |title| {
+                .acp_permission => |review| {
                     if (t.cancel_requested) {
-                        self.alloc.free(title);
+                        self.alloc.free(review.description);
                         continue;
                     }
-                    if (toolState(self, idx)) |st| {
-                        if (st.acp_permission) |v| self.alloc.free(v);
-                        st.acp_permission = title;
-                    } else self.alloc.free(title);
+                    const st = toolState(self, idx) orelse {
+                        self.alloc.free(review.description);
+                        client.decidePermission(false);
+                        continue;
+                    };
+                    st.permission_serial +%= 1;
+                    st.permission_scroll = 0;
+                    st.acp_permission = review;
+                    const by_turn = t.acp_turn_grant == st.generation and review.described;
+                    const by_mode = st.approval_mode == .auto and review.read_only;
+                    if (review.allow_once and (by_turn or by_mode)) {
+                        resolveAcp(self, idx, true);
+                        setToolNote(self, idx, if (by_turn) "approved for this turn" else "auto-approved read-only ACP operation");
+                    }
                 },
                 .phase => |phase| {
                     if (t.cancel_requested) continue;
                     t.request.setPhase(phase);
+                },
+                .acp_session => |session| {
+                    if (t.acp_session) |old| self.alloc.free(old);
+                    t.acp_session = session.id;
+                    t.acp_local_only = !session.can_load;
+                    if (session.reconnect and !session.can_load) setToolNote(self, idx, local_only_notice);
+                    checkpoint = true;
+                },
+                .acp_tool => |update| {
+                    if (update.start or update.status == .ok or update.status == .err) checkpoint = true;
+                    defer update.arena.deinit();
+                    try self.ai.threads.applyAcpTool(self.alloc, idx, update);
                 },
                 .usage => |usage| {
                     if (t.cancel_requested) continue;
@@ -1582,6 +1967,7 @@ pub fn drainAi(self: *App) !bool {
                         continue;
                     }
                     aiHandleToolCalls(self, idx, calls);
+                    checkpoint = true;
                 },
             }
         }
@@ -1591,11 +1977,13 @@ pub fn drainAi(self: *App) !bool {
             // can reuse the client immediately (no Busy race).
             t.request.finish(self.nowMs());
             client.joinAfterTerminal();
-            if (self.ai.config) |cfg| if (cfg.acp_command != null) {
-                if (toolState(self, idx)) |state| if (state.acp_permission) |v| {
-                    self.alloc.free(v);
+            if (threadConfig(self, idx)) |cfg| if (cfg.acp_command != null) {
+                if (toolState(self, idx)) |state| {
+                    t.acp_turn_grant = null;
+                    leaveApproval(self, idx);
+                    if (state.acp_permission) |review| self.alloc.free(review.description);
                     state.acp_permission = null;
-                };
+                }
                 const conflicts = app_agent_edit.refreshAfterAcp(self);
                 if (conflicts > 0) setToolNote(self, idx, "ACP finished: some buffers conflict with disk; local edits preserved, review before saving");
             };
@@ -1623,20 +2011,39 @@ pub fn drainAi(self: *App) !bool {
         const st = toolState(self, idx);
         const waiting_tools = if (st) |s| s.active or s.pending_followup else false;
         if (t.status == .streaming and !waiting_tools and !client.isRunning() and !client.hasEvents()) {
-            t.request.finish(self.nowMs());
+            cancelClient(self, idx);
             self.ai.threads.fail(self.alloc, idx, "stream ended unexpectedly");
+            checkpoint = true;
             changed = true;
         }
+        if (saw_terminal or checkpoint) saveHistory(self, idx, null);
     }
     return changed;
+}
+
+pub fn aiTurnGrantActive(self: *App) bool {
+    const state = toolState(self, self.ai.threads.active) orelse return false;
+    return self.ai.threads.activeThread().acp_turn_grant == state.generation;
+}
+
+pub fn aiApprovalAttention(self: *App) bool {
+    return aiTurnGrantActive(self) or pendingAcp(self, self.ai.threads.active) != null;
+}
+
+fn approvalStatus(self: *App, a: std.mem.Allocator) !?[]const u8 {
+    const idx = pendingAcp(self, self.ai.threads.active) orelse return null;
+    const owner = &self.ai.threads.items.items[idx];
+    const label = if (aiTurnGrantActive(self)) "AUTO-TURN · F6" else "F6 approval";
+    return try std.fmt.allocPrint(a, "{s} · {s}", .{ label, owner.title });
 }
 
 /// Right-aligned status-bar segment: active thread / model / status. null
 /// until the session has at least one thread (the rail may never be opened).
 pub fn aiStatusText(self: *App, a: std.mem.Allocator) !?[]const u8 {
     if (self.ai.threads.items.items.len == 0) return null;
+    if (try approvalStatus(self, a)) |text| return text;
     const t = self.ai.threads.activeThreadConst();
-    const model: []const u8 = if (self.ai.config) |cfg| cfg.model else ai.config.default_model;
+    const model: []const u8 = if (threadConfig(self, self.ai.threads.active)) |cfg| cfg.model else ai.config.default_model;
     return @as(?[]const u8, try std.fmt.allocPrint(a, "agent {s} · {s} · {s}", .{ t.title, model, aiStatusLabelFor(self, self.ai.threads.active) }));
 }
 
@@ -1644,8 +2051,9 @@ pub fn aiStatusText(self: *App, a: std.mem.Allocator) !?[]const u8 {
 /// full form would collide with the left status text / git branch.
 pub fn aiStatusTextCompact(self: *App, a: std.mem.Allocator) !?[]const u8 {
     if (self.ai.threads.items.items.len == 0) return null;
+    if (try approvalStatus(self, a)) |text| return text;
     const t = self.ai.threads.activeThreadConst();
-    const model: []const u8 = if (self.ai.config) |cfg| cfg.model else ai.config.default_model;
+    const model: []const u8 = if (threadConfig(self, self.ai.threads.active)) |cfg| cfg.model else ai.config.default_model;
     return @as(?[]const u8, try std.fmt.allocPrint(a, "{s} · {s} · {s}", .{ t.title, model, aiStatusLabelFor(self, self.ai.threads.active) }));
 }
 
@@ -1653,6 +2061,7 @@ pub fn aiStatusTextCompact(self: *App, a: std.mem.Allocator) !?[]const u8 {
 /// (model omitted) instead of dropping the segment entirely.
 pub fn aiStatusTextMini(self: *App, a: std.mem.Allocator) !?[]const u8 {
     if (self.ai.threads.items.items.len == 0) return null;
+    if (try approvalStatus(self, a)) |text| return text;
     const t = self.ai.threads.activeThreadConst();
     return @as(?[]const u8, try std.fmt.allocPrint(a, "{s} · {s}", .{ t.title, aiStatusLabelFor(self, self.ai.threads.active) }));
 }
@@ -1780,6 +2189,29 @@ const Assembler = struct {
         try self.flush();
     }
 };
+
+const ComposerWindow = struct { text: []const u8, cells: usize, caret: usize };
+
+fn composerWindow(a: std.mem.Allocator, win: vaxis.Window, before: []const u8, after: []const u8, cap: usize) !ComposerWindow {
+    if (cap == 0) return .{ .text = "", .cells = 0, .caret = 0 };
+    // Give the following text up to half the row. At the end of a draft the
+    // caret still needs a free cell, even when the text fits exactly.
+    const right_budget = @max(@min(autil.cellWidth(win, after), cap / 2), 1);
+    const left_cap = cap - right_budget;
+    const clipped_left = autil.cellWidth(win, before) > left_cap;
+    const left = autil.cellFitSuffix(win, before, left_cap -| @intFromBool(clipped_left));
+    const lead = if (clipped_left and left_cap > 0) "…" else "";
+    const caret = left.cells + @intFromBool(lead.len > 0);
+    const right_cap = cap - caret;
+    const clipped_right = autil.cellWidth(win, after) > right_cap;
+    const right = autil.cellFitPrefix(win, after, right_cap - @intFromBool(clipped_right));
+    const tail = if (clipped_right) "…" else "";
+    return .{
+        .text = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ lead, left.slice, right.slice, tail }),
+        .cells = caret + right.cells + @intFromBool(clipped_right),
+        .caret = caret,
+    };
+}
 
 fn spaces(alloc: std.mem.Allocator, n: usize) ![]const u8 {
     const buf = try alloc.alloc(u8, n);
@@ -2030,7 +2462,7 @@ fn appendToolCardRows(
     msg: *const Message,
 ) !void {
     const status = msg.tool_status;
-    const name = msg.tool_name orelse "tool";
+    const name = try displaySafe(a, msg.tool_name orelse "tool");
     const args = msg.tool_args orelse "";
     const now_ms = self.frame_now_ms;
     var status_style = cardStatusStyle(st, status);
@@ -2043,7 +2475,7 @@ fn appendToolCardRows(
     }
 
     var status_buf: [agent.max_status_text_bytes]u8 = undefined;
-    const status_text = agent.cardStatusText(&status_buf, switch (status) {
+    const status_text = if (msg.display_only and status == .ok) "ok" else if (msg.display_only and status == .err) "error" else agent.cardStatusText(&status_buf, switch (status) {
         .running => .running,
         .ok => .ok,
         .err => .err,
@@ -2087,7 +2519,7 @@ fn appendToolCardRows(
     }
     try appendCardRow(a, rows, inner_w, st.card_bg, header.items);
 
-    if (args.len > 0) {
+    if (args.len > 0 and (!msg.display_only or msg.tool_expanded or msg.text.len == 0)) {
         const args_safe = try displaySafe(a, args);
         if (std.mem.eql(u8, name, "terminal")) {
             // A terminal command can be far wider than the rail. Clip with an
@@ -2142,10 +2574,14 @@ fn appendToolCardRows(
             }
         },
         .cancelled => {
-            try appendCardRow(a, rows, inner_w, st.card_bg, &.{.{ .text = "  stopped (no result applied)", .style = st.faint }});
+            const detail = if (msg.text.len != 0)
+                try std.fmt.allocPrint(a, "  {s}", .{try displaySafe(a, msg.text)})
+            else
+                "  stopped (no result applied)";
+            try appendCardRow(a, rows, inner_w, st.card_bg, &.{.{ .text = detail, .style = st.faint }});
         },
         .running => {
-            try appendCardRow(a, rows, inner_w, st.card_bg, &.{.{ .text = "  ⋯ working", .style = st.faint }});
+            if (!msg.display_only) try appendCardRow(a, rows, inner_w, st.card_bg, &.{.{ .text = "  ⋯ working", .style = st.faint }});
         },
         .ok, .err, .none => {
             if (msg.text.len > 0) {
@@ -2223,6 +2659,9 @@ fn aiStatusLabelFor(self: *App, idx: usize) []const u8 {
     if (idx < self.ai.threads.items.items.len) {
         if (app_agent_terminal.statusLabelFor(self, idx)) |label| return label;
         if (toolState(self, idx)) |st| {
+            if (self.ai.threads.items.items[idx].acp_turn_grant == st.generation) return "AUTO-TURN";
+            if (st.acp_permission != null) return "approval…";
+            if (self.agent_edit.pending) |p| if (p.thread_index == idx and idx != self.ai.threads.active) return "approval…";
             if (st.active or st.pending_followup) return "tools…";
         }
         const t = &self.ai.threads.items.items[idx];
@@ -2306,6 +2745,27 @@ fn drawRailTextRow(
     try drawRailRow(win, a, y, x, w, "│", border_style, bg, segs.items, @intCast(fit.cells));
 }
 
+pub fn threadListTitle(self: *App, a: std.mem.Allocator, idx: usize) ![]const u8 {
+    const thread = &self.ai.threads.items.items[idx];
+    const title = thread.subject orelse return thread.title;
+    if (thread.root) |root| if (self.ai.browsing_root) |current| {
+        if (!std.mem.eql(u8, current, root))
+            return std.fmt.allocPrint(a, "{d} [{s}] {s}", .{ thread.id, std.fs.path.basename(root), title });
+    };
+    return std.fmt.allocPrint(a, "{d} {s}", .{ thread.id, title });
+}
+
+pub fn threadListStatus(self: *App, a: std.mem.Allocator, idx: usize, now_ns: i96) ![]const u8 {
+    const thread = &self.ai.threads.items.items[idx];
+    const label = aiStatusLabelFor(self, idx);
+    if (thread.subject == null or thread.updated_ms == 0 or !std.mem.eql(u8, label, "idle")) return label;
+    const cfg = threadConfig(self, idx) orelse return label;
+    const backend = if (cfg.acp_command != null) cfg.model else "builtin";
+    var buf: [32]u8 = undefined;
+    const age = @import("note_store.zig").formatAge(now_ns, @as(i128, thread.updated_ms) * std.time.ns_per_ms, &buf);
+    return std.fmt.allocPrint(a, "{s} {s}", .{ backend, age });
+}
+
 /// Draw the docked rail / drawer. Called after the editor panes (and the
 /// terminal) so the rail covers exactly its reserved cells; overlays that
 /// open afterwards (pickers, hovers) render above it.
@@ -2343,7 +2803,7 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
     // slots are palette-derived; the focused border is distinctly colored
     // in every theme.
     const border_style = chrome.panelBorderStyle(t, focused, rail_bg);
-    const m = ws.metrics(rail_rows, self.ai.tab);
+    var m = railMetrics(self, rail_rows);
     // Mouse-only wheel regions: the thread list and the workbox body scroll
     // the state the keyboard j/k (and aiScroll) already owns. Tabs/prompt
     // rows keep their click targets; the wheel never steals terminal input.
@@ -2413,6 +2873,19 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
         const count = try std.fmt.allocPrint(a, "{d}", .{self.ai.threads.items.items.len});
         try segs.append(a, .{ .text = count, .style = header_dim_style });
         var used: u32 = buffer.utf8.displayWidth(heading) + 2 + @as(u32, @intCast(count.len));
+        var reviews: usize = 0;
+        var completed: usize = 0;
+        for (self.ai.threads.items.items, 0..) |thread, idx| {
+            const pending_edit = if (self.agent_edit.pending) |p| p.thread_index == idx else false;
+            if (pending_edit or self.ai.tool_states.items[idx].acp_permission != null or std.mem.eql(u8, aiStatusLabelFor(self, idx), "approval…")) reviews += 1;
+            if (thread.unread_done and std.mem.eql(u8, aiStatusLabelFor(self, idx), "done")) completed += 1;
+        }
+        if (reviews > 0 or completed > 0) {
+            const badge = try std.fmt.allocPrint(a, " · review {d} done {d}", .{ reviews, completed });
+            const fit = autil.cellFitPrefix(win, badge, content_w -| used);
+            try segs.append(a, .{ .text = fit.slice, .style = header_dim_style });
+            used += @intCast(fit.cells);
+        }
         // right-aligned "+" affordance (n / + also work from the rail).
         if (content_w >= used + 2) {
             try segs.append(a, .{ .text = try spaces(a, content_w - used - 1), .style = .{ .bg = header_bg } });
@@ -2430,18 +2903,30 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
         try drawRailRow(win, a, m.header_row, x, w, "│", header_border_style, header_bg, segs.items, used);
     }
 
-    // ---- workspace group ----
-    {
+    // Expanded thread browsing keeps its workspace group; ordinary coding
+    // uses the header and current conversation, without an empty list.
+    if (m.thread_rows > 0) {
         var segs = std.ArrayList(vaxis.Segment).empty;
-        const ws_fit = autil.cellFitPrefix(win, self.curWsName(), content_w);
+        const help_label = "Ctrl-w a input";
+        const help = if (self.ai.focus == .rail and content_w > help_label.len) help_label else "";
+        const help_width: u32 = @intCast(help.len);
+        const ws_fit = autil.cellFitPrefix(win, self.curWsName(), content_w - help_width - @intFromBool(help_width > 0));
         try segs.append(a, .{ .text = ws_fit.slice, .style = st.faint });
-        try drawRailRow(win, a, m.group_row, x, w, "│", border_style, rail_bg, segs.items, @intCast(ws_fit.cells));
+        var used: u32 = @intCast(ws_fit.cells);
+        if (help_width > 0 and used + 1 + help_width <= content_w) {
+            try segs.append(a, .{ .text = try spaces(a, content_w - used - help_width), .style = st.faint });
+            try segs.append(a, .{ .text = help, .style = st.faint });
+            used = content_w;
+        }
+        try drawRailRow(win, a, m.group_row, x, w, "│", border_style, rail_bg, segs.items, used);
     }
 
     if (self.ai.thread_cursor >= self.ai.threads.items.items.len) {
         self.ai.thread_cursor = self.ai.threads.items.items.len - 1;
     }
-    if (self.ai.threads.items.items.len <= m.thread_rows) {
+    if (m.thread_rows == 0) {
+        // Hidden list state remains intact until Ctrl-w a expands it.
+    } else if (self.ai.threads.items.items.len <= m.thread_rows) {
         self.ai.thread_top = 0;
     } else {
         const n = self.ai.threads.items.items.len;
@@ -2454,6 +2939,7 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
 
     const muted_sel = chrome.mutedSelectionColor(t);
     var cursor_row: ?u32 = null;
+    const now_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
     var vis: u32 = 0;
     while (vis < m.thread_rows) : (vis += 1) {
         const ti = self.ai.thread_top + vis;
@@ -2473,7 +2959,7 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
             .bold = attached,
         };
         const dot_style = threadDotStyle(st, thread.status, self.frame_now_ms);
-        const status_text = aiStatusLabelFor(self, ti);
+        const status_text = try threadListStatus(self, a, ti, now_ns);
         const status_cells = autil.cellWidth(win, status_text);
         // Active thread: `>` + bold in monochrome. Other rows keep an ASCII
         // status marker so no nerd-font/geometric glyph is required.
@@ -2491,7 +2977,8 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
         // use the full row (narrow rails never overflow).
         const show_status = content_w >= used + status_cells + 5;
         const title_cap: usize = @intCast(content_w -| used -| (if (show_status) status_cells + 1 else 0));
-        const title_fit = autil.cellFitPrefix(win, thread.title, title_cap);
+        const row_title = try threadListTitle(self, a, ti);
+        const title_fit = autil.cellFitPrefix(win, row_title, title_cap);
         try segs.append(a, .{ .text = title_fit.slice, .style = title_style });
         used += @intCast(title_fit.cells);
         if (show_status) {
@@ -2526,7 +3013,11 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
         const active_status_label = aiStatusLabelFor(self, active_idx);
         try segs.append(a, .{ .text = active_status_label, .style = styleOn(railStatusStyle(st, active.status, self.frame_now_ms), st.band_bg) });
         var used: u32 = @intCast(autil.cellWidth(win, active.title) + 3 + autil.cellWidth(win, active_status_label));
-        const model: []const u8 = if (self.ai.config) |cfg| cfg.model else ai.config.default_model;
+        const model: []const u8 = if (threadConfig(self, self.ai.threads.active)) |cfg| cfg.model else ai.config.default_model;
+        if (toolState(self, active_idx)) |state| if (active.acp_turn_grant == null and state.approval_mode == .auto and content_w >= used + 7) {
+            try segs.append(a, .{ .text = " · auto", .style = styleOn(st.dim, st.band_bg) });
+            used += 7;
+        };
         const mw = autil.cellWidth(win, model);
         if (content_w >= used + mw + 2) {
             const fit = autil.cellFitSuffix(win, model, content_w -| used -| 1);
@@ -2624,7 +3115,9 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
     }
 
     // ---- band transition: tab strip | body ----
-    try drawRailRow(win, a, m.tabs_sep_row, x, w, "│", border_style, rail_bg, &.{}, 0);
+    if (pendingAcp(self, active_idx)) |idx| {
+        try drawAcpReview(self, a, win, st, x, w, &m, idx);
+    } else try drawRailRow(win, a, m.tabs_sep_row, x, w, "│", border_style, rail_bg, &.{}, 0);
 
     // ---- body ----
     if (m.body_rows > 0) {
@@ -2690,21 +3183,22 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
         const streaming = active.status == .streaming;
         const hint = if (streaming) "Ctrl+c stop" else "Enter send";
         var hint_fit = autil.cellFitSuffix(win, hint, content_w -| prefix_cells -| 2);
-        const safe_input = try displaySafe(a, active.input.items);
+        const before = try displaySafe(a, active.input.items[0..active.input_cursor]);
+        const after = try displaySafe(a, active.input.items[active.input_cursor..]);
         var input_cap = content_w -| prefix_cells -| @as(u32, @intCast(hint_fit.cells)) -| 2;
-        if (safe_input.len > 0 and autil.cellWidth(win, safe_input) > input_cap) {
+        if (autil.cellWidth(win, before) + @max(autil.cellWidth(win, after), 1) > input_cap) {
             hint_fit = .{ .slice = "", .cells = 0 };
             input_cap = content_w -| prefix_cells;
         }
         const hint_cells: u32 = @intCast(hint_fit.cells);
-        const fit = autil.cellFitSuffix(win, safe_input, input_cap);
+        const fit = try composerWindow(a, win, before, after, input_cap);
         const placeholder = try std.fmt.allocPrint(a, "Message {s}…", .{active.title});
         const placeholder_fit = autil.cellFitPrefix(win, placeholder, input_cap);
         var segs = std.ArrayList(vaxis.Segment).empty;
         try segs.append(a, .{ .text = prefix, .style = styleOn(st.accent, st.band_bg) });
         var used: u32 = prefix_cells;
-        if (fit.cells > 0) {
-            try segs.append(a, .{ .text = fit.slice, .style = styleOn(st.base, st.band_bg) });
+        if (active.input.items.len != 0) {
+            try segs.append(a, .{ .text = fit.text, .style = styleOn(st.base, st.band_bg) });
             used += @intCast(fit.cells);
         } else if (placeholder_fit.cells > 0) {
             try segs.append(a, .{ .text = placeholder_fit.slice, .style = styleOn(st.faint, st.band_bg) });
@@ -2725,7 +3219,7 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
             }, .agent_prompt_focus);
         }
         if (self.ai.focus == .prompt) {
-            const cursor_col = x + 2 + prefix_cells + @as(u32, @intCast(fit.cells));
+            const cursor_col = x + 2 + prefix_cells + @as(u32, @intCast(fit.caret));
             self.vx.screen.cursor = .{
                 .row = @intCast(prompt_row),
                 .col = @intCast(@min(cursor_col, x + w - 2)),
@@ -2742,6 +3236,101 @@ pub fn drawAiRail(self: *App, a: std.mem.Allocator, win: vaxis.Window) !void {
             self.vx.screen.cursor_shape = .block;
         }
     }
+}
+
+// The banner occupies the tab separator on every tab. The preview and
+// focused card reserve their own body rows so transcript scrolling, a long
+// tool title, or a native terminal/diff review cannot displace the actions.
+fn drawAcpReview(self: *App, a: std.mem.Allocator, win: vaxis.Window, st: Styles, x: u32, w: u32, m: *ws.Metrics, idx: usize) !void {
+    const owner = &self.ai.threads.items.items[idx];
+    const state = &self.ai.tool_states.items[idx];
+    const review = state.acp_permission.?;
+    const focused = self.ai.focus == .approval and idx == self.ai.threads.active;
+    const bg = if (focused) chrome.mutedSelectionColor(self.theme) else st.card_bg;
+    const warn = styleOn(st.warn, bg);
+    const base = styleOn(st.base, bg);
+    const width = w -| 3;
+    const header = try std.fmt.allocPrint(a, "{s} ACP permission · {s}", .{ if (focused) ">" else "F6", owner.title });
+    try drawRailTextRow(self, win, a, m.tabs_sep_row, x, w, warn, bg, header, warn);
+    if (self.mouseTargetsCollecting()) self.addHintTarget(.{ .row = m.tabs_sep_row, .col = x + 2, .width = width, .height = 1 }, .{ .acp_review = .{ .thread = idx, .serial = state.permission_serial, .choice = .focus } });
+    if (m.body_rows == 0) return;
+    if (w < 23) {
+        try drawRailTextRow(self, win, a, m.body_top, x, w, warn, bg, "Widen to review", warn);
+        m.body_top += 1;
+        m.body_rows -= 1;
+        return;
+    }
+    if (idx != self.ai.threads.active or (!focused and self.ai.tab != .chat)) {
+        const end = std.mem.indexOfScalar(u8, review.description, '\n') orelse review.description.len;
+        try drawRailTextRow(self, win, a, m.body_top, x, w, warn, bg, review.description[0..end], base);
+        m.body_top += 1;
+        m.body_rows -= 1;
+        return;
+    }
+
+    const rows = @min(m.body_rows, if (focused) @as(u32, 10) else @as(u32, 5));
+    const action_rows: u32 = @intFromBool(focused);
+    const caution_rows: u32 = @intFromBool(!review.described and rows > action_rows);
+    const details = rows - caution_rows - action_rows;
+    var top = m.body_top;
+    if (caution_rows != 0) {
+        try drawRailTextRow(self, win, a, top, x, w, warn, bg, "No harness description; A denies", warn);
+        top += 1;
+    }
+    const action_row = top + details;
+    var fields = std.mem.splitScalar(u8, review.description, '\n');
+    while (top < action_row) : (top += 1) {
+        const line = fields.next() orelse "";
+        if (focused and std.mem.startsWith(u8, line, "Details: ")) {
+            try drawRailTextRow(self, win, a, top, x, w, warn, bg, "Details · j/k scroll · Esc back", warn);
+            top += 1;
+            var raw = line["Details: ".len..];
+            var lines = std.ArrayList([]const u8).empty;
+            while (raw.len > 0) {
+                const fit = autil.cellFitPrefix(win, raw, width);
+                if (fit.slice.len == 0) break;
+                try lines.append(a, fit.slice);
+                raw = raw[fit.slice.len..];
+            }
+            state.permission_scroll = @min(state.permission_scroll, lines.items.len -| (action_row - top));
+            var at = state.permission_scroll;
+            while (top < action_row) : (top += 1) {
+                const text = if (at < lines.items.len) lines.items[at] else "";
+                try drawRailTextRow(self, win, a, top, x, w, warn, bg, text, base);
+                at += 1;
+            }
+            break;
+        }
+        const fit = autil.cellFitPrefix(win, line, width);
+        const shown = if (fit.slice.len == line.len) line else try std.fmt.allocPrint(a, "{s}…", .{autil.cellFitPrefix(win, line, width -| 1).slice});
+        try drawRailTextRow(self, win, a, top, x, w, warn, bg, shown, base);
+    }
+    if (focused) {
+        const compact = width < 32;
+        const tiny = width < 29;
+        const buttons = [_]struct { label: []const u8, choice: @FieldType(AcpAction, "choice") }{
+            .{ .label = if (tiny) "[a]one" else "[a] once", .choice = .once },
+            .{ .label = if (!review.described or !review.allow_once) (if (tiny) "[A]no" else "[A] deny") else if (tiny) "[A]turn" else if (compact) "[A] turn" else "[A] all turn", .choice = .turn },
+            .{ .label = if (tiny) "[r]no" else "[r] reject", .choice = .reject },
+        };
+        var used: u32 = 0;
+        var segs = std.ArrayList(vaxis.Segment).empty;
+        for (buttons) |button| {
+            const len: u32 = @intCast(button.label.len);
+            if (used + len > width) break;
+            try segs.append(a, .{ .text = button.label, .style = styleOn(st.bold, bg) });
+            if (self.mouseTargetsCollecting()) self.addHintTarget(.{ .row = action_row, .col = x + 2 + used, .width = len, .height = 1 }, .{ .acp_review = .{ .thread = idx, .serial = state.permission_serial, .choice = button.choice } });
+            used += len;
+            if (used < width) {
+                try segs.append(a, .{ .text = " ", .style = base });
+                used += 1;
+            }
+        }
+        try drawRailRow(win, a, action_row, x, w, "│", warn, bg, segs.items, used);
+        self.vx.screen.cursor_vis = false;
+    }
+    m.body_top += rows;
+    m.body_rows -= rows;
 }
 
 fn packThemeRgb(rgb: [3]u8) u32 {
@@ -3010,7 +3599,7 @@ fn drawTerminalTab(
     const last = app_agent_terminal.lastCard(self, self.ai.threads.active);
 
     if (pending) |p| {
-        const running = self.agent_terminal.job != null;
+        const running = app_agent_terminal.runningFor(self, self.ai.threads.active);
         lines_bg = st.card_bg;
         if (y < bottom) {
             const icon = if (running) animation.spinnerGlyph(self.frame_now_ms) else "!";
@@ -3134,7 +3723,7 @@ fn drawTerminalTab(
         const line_count: u32 = @intCast(lines.items.len);
         const max_top = line_count -| visible;
         app_agent_terminal.setMaxScroll(self, max_top);
-        const top = @min(self.agent_terminal.scroll, max_top);
+        const top = @min(app_agent_terminal.scrollTop(self), max_top);
         var i: u32 = 0;
         while (i < visible and top + i < line_count) : (i += 1) {
             try drawRailTextRow(self, win, a, y + i, x, w, border_style, lines_bg, lines.items[top + i], styleOn(st.base, lines_bg));
@@ -3269,7 +3858,7 @@ fn appendRequestTelemetryRows(
     try appendWrappedPlain(a, rows, content_w, first, first_style);
 
     if (req.usage) |usage| {
-        const second = if (self.ai.config) |cfg| blk: {
+        const second = if (threadConfig(self, self.ai.threads.active)) |cfg| blk: {
             if (cfg.context_tokens) |limit| {
                 const percent = (@as(u128, usage.total_tokens) * 100) / limit;
                 break :blk try std.fmt.allocPrint(a, "ctx {d}% · in {d} · out {d}", .{
@@ -3316,7 +3905,7 @@ fn drawChatBody(
     }
     var card_rows: std.ArrayList(CardRow) = .empty;
     defer card_rows.deinit(self.alloc);
-    const model: []const u8 = if (self.ai.config) |cfg| cfg.model else ai.config.default_model;
+    const model: []const u8 = if (threadConfig(self, self.ai.threads.active)) |cfg| cfg.model else ai.config.default_model;
 
     for (active.messages.items, 0..) |msg, mi| {
         if (msg.role == .tool) {
@@ -3338,10 +3927,6 @@ fn drawChatBody(
         try appendWrappedPlain(a, &rows, content_w, "[stream cancelled]", st.faint);
     }
     if (toolState(self, self.ai.threads.active)) |tool_state| {
-        if (tool_state.acp_permission) |title| {
-            const notice = try std.fmt.allocPrint(a, "ACP permission: {s} · a allow once / r reject / Ctrl+c cancel", .{title});
-            try appendWrappedPlain(a, &rows, content_w, notice, st.error_style);
-        }
         if (tool_state.note) |note| {
             try appendWrappedPlain(a, &rows, content_w, note, st.faint);
         }

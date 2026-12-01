@@ -1,7 +1,10 @@
 //! highlight — App method group split out of src/main.zig (physical move).
 
 const std = @import("std");
+const replace_plan = @import("../editor/replace_plan.zig");
+const text_object_edit = @import("../editor/text_object_edit.zig");
 const edit_range = @import("../editor/edit_range.zig");
+const indent_mod = @import("../editor/indent.zig");
 const editor = @import("../editor/root.zig");
 const syntax = @import("../syntax.zig");
 const term = @import("../term.zig");
@@ -17,6 +20,16 @@ const Buffer = App.Buffer;
 
 // ---- tree-sitter syntax highlighting ----
 
+/// Each view parses its own text; only compiled language queries are shared.
+pub fn newHighlighter(self: *App, lang: []const u8) !syntax.Highlighter {
+    for (self.buffers.items) |*other| {
+        if (other.hl) |*existing| {
+            if (std.mem.eql(u8, existing.lang_name, lang)) return existing.forAnotherBuffer();
+        }
+    }
+    return syntax.Highlighter.init(self.alloc, lang);
+}
+
 /// Merged non-overlapping spans for the visible byte range of `buf`
 /// (later spans win overlaps), arena-allocated. Empty when highlighting
 /// is inactive (no grammar for the filetype / over the size limit).
@@ -24,16 +37,24 @@ const Buffer = App.Buffer;
 /// Every buffer owns its highlighter (`Buffer.hl`), so ANY window —
 /// focused or not, showing the current buffer or another — gets real
 /// tree-sitter highlighting for what it displays. Reparse policy: a
-/// single recorded edit since the last parse takes the incremental path
-/// (tree.edit + parse); everything else (undo/redo, multi-edit ops, first
-/// parse, forced full reparses) falls back to a full reparse — the
-/// incremental bookkeeping must never guess.
+/// single recorded edit supplies exact offsets. A batch or undo uses the
+/// actual before/after text. First parses and explicit resets start fresh.
 pub fn visibleSpansFor(self: *App, buf: *Buffer, arena: std.mem.Allocator, view_top: u32, content_rows: u32) ![]syntax.Span {
+    const lang = if (buf.hl) |*h| h.lang_name else syntax.languageFor(autil.filetypeOf(buf.path)) orelse return &.{};
+    if (buf.pt.len() > syntax.bufferSizeLimit(lang)) {
+        if (buf.hl) |*h| {
+            h.deinit();
+            buf.hl = null;
+            buf.spans_cache_valid = false;
+            buf.decors_cache_valid = false;
+            if (buf.markdown_arena) |*md| md.deinit();
+            buf.markdown_arena = null;
+            buf.markdown_layout = null;
+        }
+        return &.{};
+    }
     if (buf.hl == null) {
-        const ft = autil.filetypeOf(buf.path);
-        const lang = syntax.languageFor(ft) orelse return &.{};
-        if (buf.pt.len() > syntax.SIZE_LIMIT) return &.{};
-        buf.hl = syntax.Highlighter.init(self.alloc, lang) catch null;
+        buf.hl = self.newHighlighter(lang) catch return &.{};
     }
     const hl = &buf.hl.?;
     const hist = &buf.history;
@@ -51,6 +72,8 @@ pub fn visibleSpansFor(self: *App, buf: *Buffer, arena: std.mem.Allocator, view_
         if (incremental) {
             const e = hist.last_record.?;
             try hl.reparseEdit(e.pos, e.pos + @as(u32, @intCast(e.before.len)), e.pos + @as(u32, @intCast(e.after.len)), text);
+        } else if (parsed and rev > buf.syntax_revision) {
+            try hl.reparseChanges(text);
         } else {
             try hl.reparse(text);
         }
@@ -131,7 +154,7 @@ pub fn visibleSpansFor(self: *App, buf: *Buffer, arena: std.mem.Allocator, view_
 /// Call AFTER visibleSpansFor so the tree is fresh.
 pub fn visibleDecorsFor(self: *App, buf: *Buffer, arena: std.mem.Allocator, view_top: u32, content_rows: u32) ![]syntax.Decor {
     const hl = if (buf.hl) |*h| h else return &.{};
-    if (hl.decor_query == null or hl.tree == null) return &.{};
+    if (hl.queries.decorations == null or hl.tree == null) return &.{};
     const rev = buf.history.revision;
     const line_count = buf.pt.lineCount();
     const start = buf.pt.lineStart(@min(view_top, line_count -| 1));
@@ -167,7 +190,7 @@ pub fn visibleMarkdownFor(
     content_width: u32,
 ) !?*markdown.Layout {
     const hl = if (buf.hl) |*h| h else return null;
-    if (hl.decor_query == null) return null;
+    if (hl.queries.decorations == null) return null;
     const rev = buf.history.revision;
     if (buf.markdown_layout != null and buf.markdown_cache_rev == rev and
         buf.markdown_cache_top == view_top and buf.markdown_cache_rows == content_rows and
@@ -177,13 +200,44 @@ pub fn visibleMarkdownFor(
     buf.markdown_arena = std.heap.ArenaAllocator.init(self.alloc);
     buf.markdown_layout = null;
     const a = buf.markdown_arena.?.allocator();
-    const layout = try markdown.build(a, &buf.pt, decors, win, content_width, buf.path);
+    const layout = try markdownForRange(buf, a, win, decors, view_top, content_rows, content_width, null);
     buf.markdown_layout = layout;
     buf.markdown_cache_rev = rev;
     buf.markdown_cache_top = view_top;
     buf.markdown_cache_rows = content_rows;
     buf.markdown_cache_width = content_width;
     return layout;
+}
+
+pub fn markdownForRange(
+    buf: *Buffer,
+    a: std.mem.Allocator,
+    win: @import("vaxis").Window,
+    decors: []const syntax.Decor,
+    view_top: u32,
+    content_rows: u32,
+    content_width: u32,
+    draft: ?@import("table_cell.zig").Preview,
+) !*markdown.Layout {
+    const start = buf.pt.lineStart(view_top);
+    const bottom = view_top + content_rows;
+    const end = if (bottom >= buf.pt.lineCount()) buf.pt.len() else buf.pt.lineStart(bottom);
+    const visible: markdown.LineRange = .{ .start = view_top, .end = bottom };
+    var table_start = start;
+    var table_end = end;
+    for (decors) |d| {
+        if (d.kind != .table or d.end <= start or d.start >= end) continue;
+        table_start = @min(table_start, d.start);
+        table_end = @max(table_end, d.end);
+    }
+    if (table_start == start and table_end == end)
+        return markdown.build(a, &buf.pt, decors, win, content_width, buf.path, visible, draft);
+
+    // A table entering or leaving the viewport must keep the same widths.
+    // Query its full set of cells and inline decorations before layout.
+    var full = std.ArrayList(syntax.Decor).empty;
+    try buf.hl.?.decorInRange(table_start, table_end, a, &full);
+    return markdown.build(a, &buf.pt, full.items, win, content_width, buf.path, visible, draft);
 }
 
 /// Load recent files from ~/.cache/oz/recent (one path per line).
@@ -239,7 +293,7 @@ pub fn execOpMotion(self: *App, m: editor.OpMotion) !void {
         const line = self.cur().pt.lineOf(self.curCursor().*);
         const n = @max(m.count, 1);
         const start_line = @min(line, self.cur().pt.lineCount() - 1);
-        const end_line = @min(start_line + n - 1, self.cur().pt.lineCount() - 1);
+        const end_line = @min(start_line +| (n - 1), self.cur().pt.lineCount() - 1);
         const start = self.cur().pt.lineStart(start_line);
         var end = self.cur().pt.lineStart(end_line) + self.cur().pt.lineLen(end_line);
         // dd/yy take the trailing newline (the line is gone from the
@@ -259,6 +313,41 @@ pub fn execOpMotion(self: *App, m: editor.OpMotion) !void {
     // follows vim (2ciw = two words, 2i( = second nesting level)
     if (m.text_object) |kind| {
         const rng = editor.TextObject.range(&self.cur().pt, kind, self.curCursor().*, m.count);
+        const block_plan = if (m.op == .delete or m.op == .change or m.op == .yank)
+            try text_object_edit.plan(self.alloc, &self.cur().pt, kind, rng, m.op == .change)
+        else
+            null;
+        if (block_plan) |plan| {
+            defer plan.deinit(self.alloc);
+            // Empty multiline interiors keep their delimiter newline; c enters
+            // Insert at the empty body instead of joining both delimiter lines.
+            if (plan.register.start == plan.register.end) {
+                if (m.op == .change) {
+                    self.curCursor().* = plan.register.start;
+                    try self.applyOpRange(m.op, plan.register.start, plan.register.end, false, false);
+                }
+                return;
+            }
+            try self.setRegister(plan.register.start, plan.register.end, plan.linewise);
+            if (m.op == .yank) {
+                try self.setMsg(try std.fmt.allocPrint(self.alloc, "yanked {d} bytes", .{plan.register.end - plan.register.start}));
+                return;
+            }
+            const start_pos = self.lspPositionAt(&self.cur().pt, plan.edit.start);
+            const end_pos = self.lspPositionAt(&self.cur().pt, plan.edit.end);
+            const offsets = captureInlayOffsetsForReplace(self, plan.edit.start, plan.edit.end - plan.edit.start, @intCast(plan.replacement.len));
+            defer if (offsets) |value| self.alloc.free(value);
+            self.cur().history.beginGroup();
+            try self.recordEdit(plan.edit.start, plan.edit.end - plan.edit.start, plan.replacement);
+            self.curCursor().* = @min(plan.cursor, self.cur().pt.len());
+            if (m.op == .change) {
+                self.state.mode = .insert;
+                self.in_insert = true;
+            } else self.cur().history.endGroup();
+            self.markDirtyRange(start_pos, end_pos, plan.replacement);
+            if (offsets) |value| applyInlayOffsetsAfterHistory(self, value);
+            return;
+        }
         try self.applyOpRange(m.op, rng.start, rng.end, false, false);
         return;
     }
@@ -299,12 +388,30 @@ pub fn execOpMotion(self: *App, m: editor.OpMotion) !void {
         return;
     }
     // normal mode: d/c/y over [cursor, target). vim semantics:
-    // naturally-exclusive motions (w/b/h/l/t/^) yield a half-open
-    // range [cursor, target) as-is; inclusive motions ($/e/f/%)
+    // naturally-exclusive motions (w/b/h/l/^) yield a half-open
+    // range [cursor, target) as-is; inclusive motions ($/e/f/t/%)
     // include the full character at the sorted right endpoint, including
     // multibyte characters and backward inclusive find motions.
-    const target_pos = editor.Motion.target(&self.cur().pt, m.motion, m.args, self.curCursor().*, m.count);
-    const range = edit_range.characterwise(&self.cur().pt, self.curCursor().*, target_pos, m.inclusive);
+    //
+    // Find/till operators require the count-th match. A miss aborts the
+    // entire edit; using the cursor as a fallback would delete a character
+    // for an inclusive motion, or enter Insert for a change with no target.
+    const pt = &self.cur().pt;
+    const from = self.curCursor().*;
+    if (m.motion == .line_end and m.op == .yank) {
+        // [count]y$ ends before the target line's terminator, including on
+        // empty and CRLF lines where there is no final glyph to include.
+        const line = pt.clampLine(pt.lineOf(from) +| (m.count -| 1));
+        const end = pt.lineStart(line) + pt.lineTextLen(line);
+        if (from >= end) return self.setRegister(end, end, false);
+        return self.applyOpRange(.yank, from, end, false, false);
+    }
+    const target_pos = switch (m.motion) {
+        .find, .find_back => editor.Motion.findTarget(pt, from, m.args.ch, if (m.motion == .find) 1 else -1, m.count) orelse return,
+        .till, .till_back => editor.Motion.tillTarget(pt, from, m.args.ch, if (m.motion == .till) 1 else -1, m.count) orelse return,
+        else => editor.Motion.target(pt, m.motion, m.args, from, m.count),
+    };
+    const range = edit_range.characterwise(pt, from, target_pos, m.inclusive);
     try self.applyOpRange(m.op, range.start, range.end, false, false);
 }
 
@@ -335,6 +442,24 @@ fn clampHistoryCursor(self: *App, pos: u32) u32 {
     const text_end = line_start + pt.lineTextLen(line);
     if (p > text_end) p = text_end;
     return p;
+}
+
+/// Capture anchors BEFORE a single replacement. The returned transformed
+/// offsets must be applied only AFTER the document edit succeeds; converting
+/// them against the old document would clamp a shifted EOL hint into text.
+pub fn captureInlayOffsetsForReplace(self: *App, pos: u32, removed: u32, inserted: u32) ?[]?u32 {
+    if (self.inlay_hints.items.len == 0 or self.inlay_buf != self.current) return null;
+    const pt = &self.cur().pt;
+    const offsets = self.alloc.alloc(?u32, self.inlay_hints.items.len) catch {
+        self.invalidateInlayHints();
+        return null;
+    };
+    const span = inlay_history.Span{ .pos = pos, .removed = removed, .inserted = inserted };
+    for (self.inlay_hints.items, offsets) |h, *off| {
+        const abs = pt.lineStart(h.line) + h.character;
+        off.* = if (abs <= pt.len()) inlay_history.transformOffset(abs, span) else null;
+    }
+    return offsets;
 }
 
 /// Capture the displayed hint anchors as absolute byte offsets in the
@@ -391,7 +516,7 @@ fn captureInlayOffsetsForHistory(
 /// validate UTF-8/line bounds, drop dead hints (freeing only their labels),
 /// then compute the new line/byte column. `offsets` maps 1:1 to the hint list
 /// captured before the operation.
-fn applyInlayOffsetsAfterHistory(self: *App, offsets: []const ?u32) void {
+pub fn applyInlayOffsetsAfterHistory(self: *App, offsets: []const ?u32) void {
     if (self.inlay_hints.items.len != offsets.len) return;
     const pt = &self.cur().pt;
     var write: usize = 0;
@@ -456,10 +581,10 @@ pub fn performHistoryStep(self: *App, kind: history_mod.UndoKind) HistoryOutcome
     // transaction, then convert to line/column in the NEW document.
     const inlay_offsets = captureInlayOffsetsForHistory(self, group.edits.items, kind);
     defer if (inlay_offsets) |o| self.alloc.free(o);
-    const res = switch (kind) {
-        .undo => self.cur().history.undoResult(&self.cur().pt),
-        .redo => self.cur().history.redoResult(&self.cur().pt),
-    };
+    // historyApply carries this buffer's closed folds through the same edit
+    // sequence (against a scratch copy) before running the transaction, so
+    // undo/redo never unfold blocks whose content survives.
+    const res = self.historyApply(self.cur(), kind);
     if (!res.changed) {
         return .{ .applied = false, .kind = kind, .before_cursor = before_cursor, .after_cursor = before_cursor, .revision = res.revision };
     }
@@ -559,41 +684,45 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             self.state.mode = .insert;
         },
         .insert_line_after => {
-            // o: new line below, cursor on it. One record (line ending +
-            // auto-indent) joins the insert-session undo group opened here,
-            // so a single undo reverts the whole o+typing session.
             const pt = &self.cur().pt;
             const line = pt.lineOf(self.curCursor().*);
             const ls = pt.lineStart(line);
             const text_len = pt.lineTextLen(line);
-            const indent = try self.leadingIndent(line);
-            defer self.alloc.free(indent);
-            const ending = editor.line_open.preferredEnding(pt, line);
-            const open = try editor.line_open.plan(self.alloc, ending, indent, false);
-            defer open.deinit(self.alloc);
-            // Opening a line is a fresh edit context: drop any completion
-            // menu / pending manual request left by the previous session
-            // (beginInsertSession does this, before the group opens).
+            const leading = try self.leadingIndent(line);
+            defer self.alloc.free(leading);
+            var insert_pos = ls + text_len;
+            var plan: indent_mod.NewlinePlan = undefined;
+            if (pt.len() <= indent_mod.max_insert_bytes) {
+                const doc = try self.curText();
+                defer self.alloc.free(doc);
+                const open = try indent_mod.planOpenBelow(self.alloc, doc, self.curCursor().*, autil.filetypeOf(self.cur().path), .{
+                    .indent_width = @intCast(app_mod.tab_width),
+                    .use_tabs = std.mem.indexOfScalar(u8, leading, '\t') != null,
+                });
+                insert_pos = open.pos;
+                plan = open.newline;
+            } else {
+                const ending = editor.line_open.preferredEnding(pt, line);
+                const open = try editor.line_open.plan(self.alloc, ending, leading, false);
+                plan = .{ .text = open.text, .cursor_after = open.cursor_off };
+            }
+            defer self.alloc.free(plan.text);
+            const at = self.lspPositionAt(pt, insert_pos);
             self.beginInsertSession();
             self.cur().history.beginGroup();
-            try self.cur().history.record(pt, ls + text_len, 0, open.text);
-            self.curCursor().* = ls + text_len + open.cursor_off;
+            try self.recordEdit(insert_pos, 0, plan.text);
+            self.curCursor().* = insert_pos + plan.cursor_after;
             self.in_insert = true;
             self.state.mode = .insert;
-            // Re-anchor hints by LINE only: no text was inserted inside the
-            // edited line, so an end-of-line hint belongs to it — moving it
-            // to character 0 of the new row made the insert cursor ride
-            // after stale virtual text. Hints below shift down one line.
-            self.adjustInlayHintsLineOpen(line, false);
-            // keep the git gutter marks glued to their lines (o splits the
-            // line at its end: content below shifts down one)
-            self.gitShiftInsertAt(line, text_len, 1);
-            // structural edit (newline): force a full reparse next frame —
-            // incremental parsing of a newline is where highlight drift
-            // shows up ("o then type then jk leaves gray chars")
+            if (insert_pos == ls + text_len and std.mem.count(u8, plan.text, "\n") == 1) {
+                // End-of-line hints stay attached to their original source;
+                // only rows below an ordinary open-below move down.
+                self.adjustInlayHintsLineOpen(line, false);
+            } else {
+                self.adjustInlayHintsInsert(line, insert_pos - ls, plan.text);
+            }
             self.cur().syntax_revision = std.math.maxInt(u64);
-            // Notify LSP (the new line + indent changed the document).
-            self.markDirty();
+            self.markDirtyRange(at, at, plan.text);
         },
         .insert_line_before => {
             // O: new line above, cursor on it (same open-group semantics).
@@ -609,7 +738,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             defer open.deinit(self.alloc);
             self.beginInsertSession();
             self.cur().history.beginGroup();
-            try self.cur().history.record(pt, ls, 0, open.text);
+            try self.recordEdit(ls, 0, open.text);
             self.curCursor().* = ls + open.cursor_off;
             self.in_insert = true;
             self.state.mode = .insert;
@@ -662,7 +791,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
                     const pos = self.mc.cursors.items[i];
                     const w = self.mc.wordRange(pt, pos);
                     if (w.end <= w.start) continue;
-                    try self.cur().history.record(pt, w.start, w.end - w.start, "");
+                    try self.recordEdit(w.start, w.end - w.start, "");
                     for (self.mc.cursors.items, 0..) |*c, j| {
                         if (j == i) continue;
                         if (c.* >= w.end) c.* -= w.end - w.start;
@@ -735,6 +864,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
         .diagnostic_prev => self.gotoDiagnostic(false),
         .search_next => try self.repeatSearch(false),
         .search_prev => try self.repeatSearch(true),
+        .search_clear => try self.execCommand(.noh),
         .diagnostic_line => self.showLineDiagnostics(),
         .diagnostics_list => self.toggleDiagnosticsList(),
         .hover => try self.requestNav("textDocument/hover", .hover),
@@ -759,6 +889,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
         .hunk_reset => self.applyHunk(.reset),
         .hunk_preview => self.previewHunk(),
         .blame_toggle => self.toggleBlame(),
+        .git_review => try @import("git_review.zig").open(self),
         .git_lazygit => self.launchLazygit(),
         // M3b embedded terminal
         .term_float => if (term.supported) try self.toggleTerm(.floating) else {},
@@ -773,36 +904,21 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
         .paste => try self.pasteBuffer(false, count),
         .paste_before => try self.pasteBuffer(true, count),
         .delete_char => {
-            // x: vim dl — delete `count` characters under the cursor. At
-            // the end of a line the newline is deleted (joining the next
-            // line), like vim; at EOF nothing happens. One undo group.
-            // The deleted text fills the unnamed register (charwise) —
-            // vim's xp char-swap depends on it. Capture BEFORE deleting:
-            // setRegister reads the live piece table.
+            // x deletes whole graphemes in one edit. Capture the same byte
+            // range in the unnamed register before changing the piece table.
             const c0 = self.curCursor().*;
             var reg_end = c0;
-            var i: u32 = 0;
-            while (i < @max(count, 1)) : (i += 1) {
-                if (reg_end >= self.cur().pt.len()) break;
-                const seq = self.charLenAt(&self.cur().pt, reg_end);
-                reg_end = @min(reg_end + seq, self.cur().pt.len());
+            var clusters = edit_range.graphemes(&self.cur().pt, c0, self.cur().pt.len());
+            for (0..@max(count, 1)) |_| {
+                const cluster = clusters.nextGrapheme() orelse break;
+                reg_end = @intCast(cluster.end);
             }
-            if (reg_end > c0) try self.setRegister(c0, reg_end, false);
+            if (reg_end == c0) return;
+            try self.setRegister(c0, reg_end, false);
             // LSP range in the PRE-EDIT document: [c0, reg_end).
             const start_pos = self.lspPositionAt(&self.cur().pt, c0);
             const end_pos = self.lspPositionAt(&self.cur().pt, reg_end);
-            self.cur().history.beginGroup();
-            i = 0;
-            while (i < @max(count, 1)) : (i += 1) {
-                const c = self.curCursor().*;
-                if (c >= self.cur().pt.len()) break;
-                const pt = &self.cur().pt;
-                const seq = self.charLenAt(pt, c);
-                const end = @min(c + seq, pt.len());
-                if (end <= c) break;
-                try self.cur().history.record(pt, c, end - c, "");
-            }
-            self.cur().history.endGroup();
+            try self.recordEdit(c0, reg_end - c0, "");
             self.markDirtyRange(start_pos, end_pos, "");
         },
         .delete_char_before => {
@@ -830,7 +946,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
                 // walk back to the start of the previous UTF-8 character
                 var start = c - 1;
                 while (start > 0 and (pt.byteAt(start) & 0xC0) == 0x80) start -= 1;
-                try self.cur().history.record(pt, start, c - start, "");
+                try self.recordEdit(start, c - start, "");
                 self.curCursor().* = start;
             }
             self.cur().history.endGroup();
@@ -854,7 +970,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
                 const start_pos = self.lspPositionAt(&self.cur().pt, c);
                 const end_pos = self.lspPositionAt(&self.cur().pt, end);
                 self.cur().history.beginGroup();
-                try self.cur().history.record(pt, c, end - c, "");
+                try self.recordEdit(c, end - c, "");
                 self.cur().history.endGroup();
                 self.curCursor().* = c;
                 self.markDirtyRange(start_pos, end_pos, "");
@@ -874,7 +990,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             const end_pos = self.lspPositionAt(&self.cur().pt, end);
             self.cur().history.beginGroup();
             if (end > c) {
-                try self.cur().history.record(pt, c, end - c, "");
+                try self.recordEdit(c, end - c, "");
             }
             self.state.mode = .insert;
             self.in_insert = true; // group stays open until exitInsert
@@ -901,7 +1017,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             const start_pos = self.lspPositionAt(&self.cur().pt, start);
             const end_pos = self.lspPositionAt(&self.cur().pt, end);
             self.cur().history.beginGroup();
-            try self.cur().history.record(pt, start, end - start, "");
+            try self.recordEdit(start, end - start, "");
             self.state.mode = .insert;
             self.in_insert = true;
             self.markDirtyRange(start_pos, end_pos, "");
@@ -934,7 +1050,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
                     swapped = buf[0] + 32;
                 }
                 if (swapped) |ch| {
-                    try self.cur().history.record(pt, c, 1, &.{ch});
+                    try self.recordEdit(c, 1, &.{ch});
                     self.curCursor().* = c + seq;
                 } else {
                     self.curCursor().* = c + seq;
@@ -943,43 +1059,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             self.cur().history.endGroup();
             self.markDirty();
         },
-        .join_lines => {
-            // J: join the current line with the next: remove the whole
-            // terminator (`\n` or `\r\n` — removing only the `\n` would
-            // leave a stray `\r` in the text), trim the next line's leading
-            // whitespace to one space (vim joins with a single space when
-            // the first line is non-empty).
-            const pt = &self.cur().pt;
-            const line = pt.lineOf(self.curCursor().*);
-            if (line + 1 >= pt.lineCount()) return;
-            const line_start = pt.lineStart(line);
-            const cur_text_len = pt.lineTextLen(line);
-            const term_start = line_start + cur_text_len;
-            const next_start = pt.lineStart(line + 1);
-            const next_len = pt.lineTextLen(line + 1);
-            const term_len = next_start - term_start;
-            var next_indent: u32 = 0;
-            while (next_indent < next_len) : (next_indent += 1) {
-                const b = pt.byteAt(next_start + next_indent);
-                if (b != ' ' and b != '\t') break;
-            }
-            self.cur().history.beginGroup();
-            // remove the terminator; the next line now starts at term_start
-            try self.cur().history.record(pt, term_start, term_len, "");
-            // collapse leading whitespace of the next line
-            if (next_indent > 0) {
-                try self.cur().history.record(pt, term_start, next_indent, "");
-            }
-            // join with a single space unless the first line is empty.
-            // The next line's first char now sits at term_start; inserting
-            // BEFORE it glues the lines.
-            if (cur_text_len > 0) {
-                try self.cur().history.record(pt, term_start, 0, " ");
-            }
-            self.cur().history.endGroup();
-            self.curCursor().* = @min(self.curCursor().*, pt.len());
-            self.markDirty();
-        },
+        .join_lines => try joinLines(self, count),
         .indent_line, .dedent_line => {
             // >> / <<: add / remove one indent unit (4 spaces, matching
             // the insert-mode tab) at the start of each line the count
@@ -994,7 +1074,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
             while (l <= end_line) : (l += 1) {
                 const ls = pt.lineStart(l);
                 if (action == .indent_line) {
-                    try self.cur().history.record(pt, ls, 0, indent);
+                    try self.recordEdit(ls, 0, indent);
                 } else {
                     // remove up to 4 leading spaces/tabs
                     var removed: u32 = 0;
@@ -1002,7 +1082,7 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
                         if (ls >= pt.len()) break;
                         const b = pt.byteAt(ls);
                         if (b == ' ' or b == '\t') {
-                            try self.cur().history.record(pt, ls, 1, "");
+                            try self.recordEdit(ls, 1, "");
                         } else break;
                     }
                 }
@@ -1038,27 +1118,93 @@ pub fn execAction(self: *App, action: editor.KeyEvent.ActionId, count: u32) !voi
     }
 }
 
-/// r{char}: replace the character under the cursor with `ch` (a single
-/// byte; multi-byte replacements keep the original sequence length).
-/// Like vim, the cursor stays on the replaced char (it does not move).
-/// r{char} with a vim count (3rx): replace `count` characters under the
-/// cursor with `ch`, one undo group. The cursor stays on the LAST
-/// replaced character (vim r: 3rx leaves it on the third replacement).
-pub fn replaceCharsAtCursor(self: *App, ch: u8, count: u32) !void {
+fn joinNeedsSpace(left: ?u8, right: u8) bool {
+    const prev = left orelse return false;
+    return prev != ' ' and prev != '\t' and right != ')';
+}
+
+/// Normal [count]J counts the current line. A final LF terminates the
+/// last file line; the empty display row after it is not another join target.
+fn joinLines(self: *App, count: u32) !void {
     const pt = &self.cur().pt;
-    self.cur().history.beginGroup();
-    var c = self.curCursor().*;
-    var i: u32 = 0;
-    while (i < @max(count, 1)) : (i += 1) {
-        if (c >= pt.len()) break;
-        const seq = self.charLenAt(pt, c);
-        if (seq != 1) break; // only replace single-byte chars
-        if (pt.byteAt(c) != ch) {
-            try self.cur().history.record(pt, c, 1, &.{ch});
+    if (pt.len() == 0) return;
+    const first = pt.lineOf(self.curCursor().*);
+    const last = @min(first +| (@max(count, 2) - 1), pt.lineOf(pt.len() - 1));
+    if (last <= first) return;
+
+    const first_start = pt.lineStart(first);
+    const start = first_start + pt.lineTextLen(first);
+    const last_start = pt.lineStart(last);
+    const last_end = last_start + pt.lineTextLen(last);
+    var end = last_start;
+    while (end < last_end and (pt.byteAt(end) == ' ' or pt.byteAt(end) == '\t')) end += 1;
+
+    // Copy only the span being replaced. Strip intermediate indentation in
+    // place: each inserted space fits in the preceding removed terminator.
+    const span = try self.alloc.alloc(u8, end - start);
+    defer self.alloc.free(span);
+    pt.copyRange(start, span);
+    var middle = span[pt.lineStart(first + 1) - start .. last_start - start];
+    var left: ?u8 = if (start > first_start) pt.byteAt(start - 1) else null;
+    var used: usize = 0;
+    while (std.mem.indexOfScalar(u8, middle, '\n')) |lf| {
+        const raw = middle[0..lf];
+        middle = middle[lf + 1 ..];
+        const body = std.mem.trimStart(u8, std.mem.cutSuffix(u8, raw, "\r") orelse raw, " \t");
+        if (body.len == 0) continue;
+        if (joinNeedsSpace(left, body[0])) {
+            span[used] = ' ';
+            used += 1;
         }
-        c += 1;
+        @memmove(span[used..][0..body.len], body);
+        used += body.len;
+        left = span[used - 1];
     }
+    const seam = start + @as(u32, @intCast(used));
+    if (end < last_end and joinNeedsSpace(left, pt.byteAt(end))) {
+        span[used] = ' ';
+        used += 1;
+    }
+    const from = self.lspPositionAt(pt, start);
+    const to = self.lspPositionAt(pt, end);
+    const offsets = captureInlayOffsetsForReplace(self, start, end - start, @intCast(used));
+    defer if (offsets) |value| self.alloc.free(value);
+    try self.recordEdit(start, end - start, span[0..used]);
+    var cursor = seam;
+    if (end == last_end and seam > first_start) {
+        var clusters = edit_range.graphemes(pt, first_start, seam);
+        while (clusters.nextGrapheme()) |cluster| cursor = @intCast(cluster.start);
+    }
+    self.curCursor().* = cursor;
+    self.markDirtyRange(from, to, span[0..used]);
+    if (offsets) |value| applyInlayOffsetsAfterHistory(self, value);
+}
+
+/// r{char}: replace a complete typed grapheme, atomically, within this line.
+/// A count past EOL is a no-op; the cursor stays on the final replacement.
+pub fn replaceCharsAtCursor(self: *App, text: []const u8, count: u32) !void {
+    const pt = &self.cur().pt;
+    const start = edit_range.charStart(pt, self.curCursor().*);
+    const line = pt.lineOf(start);
+    const end = pt.lineStart(line) + pt.lineTextLen(line);
+    if (start >= end) return;
+    const source = try self.alloc.alloc(u8, end - start);
+    defer self.alloc.free(source);
+    pt.copyRange(start, source);
+    const plan = (try replace_plan.plan(self.alloc, source, text, count)) orelse return;
+    defer plan.deinit(self.alloc);
+    if (std.mem.eql(u8, source[0..plan.before_len], plan.text)) {
+        self.curCursor().* = start + plan.cursor_off;
+        return;
+    }
+    const from = self.lspPositionAt(pt, start);
+    const to = self.lspPositionAt(pt, start + plan.before_len);
+    const offsets = captureInlayOffsetsForReplace(self, start, plan.before_len, @intCast(plan.text.len));
+    defer if (offsets) |value| self.alloc.free(value);
+    self.cur().history.beginGroup();
+    try self.recordEdit(start, plan.before_len, plan.text);
     self.cur().history.endGroup();
-    self.curCursor().* = c -| 1;
-    self.markDirty();
+    self.curCursor().* = start + plan.cursor_off;
+    self.markDirtyRange(from, to, plan.text);
+    if (offsets) |value| applyInlayOffsetsAfterHistory(self, value);
 }

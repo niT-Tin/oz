@@ -12,8 +12,36 @@ const autil = @import("util.zig");
 // ---- command line (':') ----
 
 pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
+    try commandKey(self, key);
+    try self.previewSearch();
+}
+
+/// Paste is data, never keystrokes: trim a linewise register's terminator,
+/// fold embedded CR/LF into spaces and discard control codes. In particular
+/// pasted Enter/Esc must not execute an Ex command or leave the prompt.
+pub fn pasteCommandText(self: *App, input: []const u8) !void {
+    self.clearCmdCompleteNames();
+    self.cmd_register_pending = false;
+    self.cmd_hist_idx = null;
+    const text = std.mem.trimEnd(u8, input, "\r\n");
+    for (text, 0..) |byte, i| {
+        if (byte == '\r' or byte == '\n') {
+            if (byte == '\n' and i > 0 and text[i - 1] == '\r') continue;
+            try self.cmdline.append(self.alloc, ' ');
+        } else if (byte >= 0x20 and byte != 0x7f or byte == '\t') {
+            try self.cmdline.append(self.alloc, byte);
+        }
+    }
+    try self.previewSearch();
+}
+
+fn commandKey(self: *App, key: vaxis.Key) !void {
+    if (self.pending_filetree_create != null) return @import("filetree.zig").filetreeCreateKey(self, key);
     // cancel
     if (key.codepoint == vaxis.Key.escape or (key.codepoint == 'c' and key.mods.ctrl)) {
+        if (self.cmdline_kind != .ex) self.restoreSearchOrigin();
+        self.search_origin = null;
+        self.cmd_register_pending = false;
         self.state.mode = .normal;
         // Esc cancelling ':' from visual mode must drop the anchor too
         // (it was kept so :'<,'>s could resolve the range on Enter).
@@ -27,6 +55,39 @@ pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
         self.clearCmdCompleteNames();
         return;
     }
+    if (self.cmd_register_pending) {
+        self.cmd_register_pending = false;
+        switch (key.codepoint) {
+            '"' => if (self.yank_buffer) |text| try self.pasteCommandText(text),
+            '+', '*' => {
+                if (self.readSystemClipboard()) |text| {
+                    defer self.alloc.free(text);
+                    try self.pasteCommandText(text);
+                } else if (self.yank_buffer) |text| try self.pasteCommandText(text);
+            },
+            '/' => if (self.last_search) |text| try self.pasteCommandText(text),
+            else => {},
+        }
+        return;
+    }
+    if (key.codepoint == 'r' and key.mods.ctrl) {
+        self.cmd_register_pending = true;
+        return;
+    }
+    if (key.codepoint == 'v' and key.mods.ctrl) {
+        if (self.readSystemClipboard()) |text| {
+            defer self.alloc.free(text);
+            try self.pasteCommandText(text);
+        } else if (self.yank_buffer) |text| try self.pasteCommandText(text);
+        return;
+    }
+    // Any edit/history selection starts a new completion session. Repeated
+    // Tabs alone retain the original candidates, even after a full filename.
+    if (key.codepoint != vaxis.Key.tab and
+        (key.text != null or key.codepoint == vaxis.Key.backspace or
+            key.codepoint == vaxis.Key.up or key.codepoint == vaxis.Key.down or
+            (key.codepoint == 'w' and key.mods.ctrl)))
+        self.clearCmdCompleteNames();
     switch (key.codepoint) {
         vaxis.Key.enter => {
             const from_visual = self.visual_anchor != null;
@@ -53,6 +114,9 @@ pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
                 // n/N. The text borrows the cmdline buffer — execSearch
                 // dupes what it keeps.
                 const bwd = self.cmdline_kind == .search_bwd;
+                self.restoreSearchOrigin();
+                self.search_origin = null;
+                self.cmd_register_pending = false;
                 self.state.mode = .normal;
                 self.cmdline_kind = .ex;
                 self.cmd_hist_idx = null;
@@ -76,7 +140,12 @@ pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
             self.cmdline.clearRetainingCapacity();
         },
         vaxis.Key.backspace => {
-            if (self.cmdline.items.len > 0) _ = self.cmdline.pop();
+            var len = self.cmdline.items.len;
+            if (len > 0) {
+                len -= 1;
+                while (len > 0 and self.cmdline.items[len] & 0xc0 == 0x80) len -= 1;
+                self.cmdline.shrinkRetainingCapacity(len);
+            }
         },
         vaxis.Key.up => {
             self.cmd_hist_idx = if (self.cmd_hist_idx) |i|
@@ -97,11 +166,11 @@ pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
         else => {},
     }
     // Tab: complete the command name (":w" → ":write") or, after
-    // ":e " / ":edit ", the file path.
+    // a file-taking edit/split command, the file path.
     if (key.codepoint == vaxis.Key.tab) {
+        if (self.cmdline_kind != .ex or self.pending_rename or self.pending_ws_rename) return;
         const line = self.cmdline.items;
-        const is_path_ctx = (line.len >= 2 and (std.mem.eql(u8, line[0..2], "e ") or
-            (line.len >= 5 and std.mem.eql(u8, line[0..5], "edit "))));
+        const is_path_ctx = editor.ex_command.fileArgStart(line) != null;
         if (is_path_ctx) {
             try self.completeCommandPath();
         } else {
@@ -128,11 +197,14 @@ pub fn handleCommandKey(self: *App, key: vaxis.Key) !void {
 /// ORIGINAL match list (stored, since the line becomes a full command
 /// name after the first Tab), advancing the completion cursor.
 pub fn completeCommandName(self: *App) !void {
+    if (self.cmd_complete_is_path) self.clearCmdCompleteNames();
     const line = self.cmdline.items;
     // the command token is up to the first space (or the whole line)
-    var split: usize = 0;
-    while (split < line.len and line[split] != ' ') : (split += 1) {}
-    const prefix = line[0..split];
+    var start: usize = 0;
+    while (start < line.len and (line[start] == ' ' or line[start] == '\t')) : (start += 1) {}
+    var split = start;
+    while (split < line.len and line[split] != ' ' and line[split] != '\t') : (split += 1) {}
+    const prefix = line[start..split];
     if (prefix.len == 0) return;
 
     // first Tab: compute the match list for the typed prefix; later Tabs
@@ -143,7 +215,7 @@ pub fn completeCommandName(self: *App) !void {
             "write",   "quit",       "quitall", "wq",    "edit",
             "vsplit",  "split",      "bnext",   "bprev", "buffers",
             "bdelete", "nohlsearch", "set",     "theme", "colorscheme",
-            "noh",     "help",
+            "noh",     "help",       "new",     "vnew",  "GitReview",
         };
         for (commands) |c| {
             if (std.mem.startsWith(u8, c, prefix)) {
@@ -159,68 +231,78 @@ pub fn completeCommandName(self: *App) !void {
     const chosen = matches[self.cmd_complete_idx % matches.len];
     self.cmd_complete_idx += 1;
 
-    // replace the command token with the full name
+    // Prefix/arguments borrow cmdline storage, which replacement may grow
+    // or overwrite. Keep them before touching it (e.g. :vsp file<Tab>).
+    const lead = try self.alloc.dupe(u8, line[0..start]);
+    defer self.alloc.free(lead);
+    const suffix = try self.alloc.dupe(u8, line[split..]);
+    defer self.alloc.free(suffix);
     self.cmdline.shrinkRetainingCapacity(0);
+    try self.cmdline.appendSlice(self.alloc, lead);
     try self.cmdline.appendSlice(self.alloc, chosen);
-    // keep any existing argument (e.g. ":set " arg)
-    if (split < line.len) {
-        try self.cmdline.appendSlice(self.alloc, line[split..]);
-    }
+    try self.cmdline.appendSlice(self.alloc, suffix);
 }
 
-/// Tab in command mode: complete the path prefix after ":e ".
+/// Tab in command mode: complete file arguments without changing the command.
 /// Cycles through matches on repeated Tab.
 pub fn completeCommandPath(self: *App) !void {
+    const paths = @import("path_completion.zig");
     const line = self.cmdline.items;
-    // find the token after "e " / "edit " (the leading ':' isn't stored)
-    var skip: usize = 0;
-    if (line.len >= 2 and std.mem.eql(u8, line[0..2], "e ")) {
-        skip = 2;
-    } else if (line.len >= 5 and std.mem.eql(u8, line[0..5], "edit ")) {
-        skip = 5;
-    } else return;
+    const skip = editor.ex_command.fileArgStart(line) orelse return;
     const prefix = line[skip..];
-
-    var matches = std.ArrayList([]const u8).empty;
-    defer {
-        for (matches.items) |m| self.alloc.free(m);
-        matches.deinit(self.alloc);
-    }
-    var root = try std.Io.Dir.cwd().openDir(self.io, ".", .{ .iterate = true });
-    defer root.close(self.io);
-    var files = std.ArrayList([]u8).empty;
-    defer {
-        for (files.items) |f| self.alloc.free(f);
-        files.deinit(self.alloc);
-    }
-    try self.walkInto(root, "", &files);
-    for (files.items) |f| {
-        if (std.mem.startsWith(u8, f, prefix)) {
-            const c = try self.alloc.dupe(u8, f);
-            try matches.append(self.alloc, c);
+    const descend = self.cmd_complete_is_path and self.cmd_complete_names.items.len == 1 and
+        std.mem.endsWith(u8, prefix, "/") and std.mem.eql(u8, prefix, self.cmd_complete_names.items[0]);
+    if (!self.cmd_complete_is_path or self.cmd_complete_names.items.len == 0 or descend) {
+        self.clearCmdCompleteNames();
+        self.cmd_complete_is_path = true;
+        const parts = paths.split(prefix);
+        const directory = try self.absolutePath(if (parts.directory.len == 0) "." else parts.directory);
+        defer self.alloc.free(directory);
+        var dir = std.Io.Dir.cwd().openDir(self.io, directory, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var iterator = dir.iterate();
+        while (try iterator.next(self.io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, parts.name)) continue;
+            if (std.mem.startsWith(u8, entry.name, ".") and !std.mem.startsWith(u8, parts.name, ".")) continue;
+            var kind = entry.kind;
+            if (kind == .sym_link) {
+                if (dir.statFile(self.io, entry.name, .{})) |stat| {
+                    kind = stat.kind;
+                } else |_| {}
+            }
+            if (kind != .file and kind != .directory and kind != .sym_link) continue;
+            const candidate = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
+                parts.directory, entry.name, if (kind == .directory) "/" else "",
+            });
+            errdefer self.alloc.free(candidate);
+            try self.cmd_complete_names.append(self.alloc, candidate);
         }
+        std.mem.sort([]const u8, self.cmd_complete_names.items, {}, paths.lessThan);
     }
-    if (matches.items.len == 0) return;
+    const matches = self.cmd_complete_names.items;
+    if (matches.len == 0) return;
 
     // cycle: self.cmd_complete_idx is the completion cursor
     // cycle through the matches: the FIRST Tab picks the first match,
     // further Tabs advance (the cursor is reset on command-line entry)
-    const chosen = matches.items[self.cmd_complete_idx % matches.items.len];
+    const chosen = matches[self.cmd_complete_idx % matches.len];
     self.cmd_complete_idx += 1;
 
-    // rebuild "e <chosen>" preserving the user's command form (e/edit)
-    self.clearCmdCompleteNames();
-    const cmd = if (line.len >= 5 and std.mem.eql(u8, line[0..5], "edit ")) "edit" else "e";
+    // Keep :sp/:vs (and aliases) intact; the command line may reallocate.
+    const command_prefix = try self.alloc.dupe(u8, line[0..skip]);
+    defer self.alloc.free(command_prefix);
     self.cmdline.clearRetainingCapacity();
-    try self.cmdline.appendSlice(self.alloc, cmd);
-    try self.cmdline.appendSlice(self.alloc, " ");
+    try self.cmdline.appendSlice(self.alloc, command_prefix);
+    if (skip > 0 and command_prefix[skip - 1] != ' ' and command_prefix[skip - 1] != '\t') try self.cmdline.append(self.alloc, ' ');
     try self.cmdline.appendSlice(self.alloc, chosen);
 }
 
-/// Drop the stored command-name completion matches (owned strings).
+/// Drop the stored Ex completion matches (owned strings).
 pub fn clearCmdCompleteNames(self: *App) void {
     for (self.cmd_complete_names.items) |n| self.alloc.free(n);
     self.cmd_complete_names.clearRetainingCapacity();
+    self.cmd_complete_is_path = false;
+    self.cmd_complete_idx = 0;
 }
 
 pub fn pushHistory(self: *App, line: []const u8) !void {
@@ -259,13 +341,13 @@ pub fn execCommand(self: *App, cmd: editor.ex_command.Command) !void {
         },
         .quit_all => @import("buffers.zig").requestQuit(self, false),
         .quit_all_force => @import("buffers.zig").requestQuit(self, true),
-        .vsplit => try self.splitWindow(.vertical),
-        .split => try self.splitWindow(.horizontal),
+        .vsplit => |path| try self.splitFileWindow(.vertical, path),
+        .split => |path| try self.splitFileWindow(.horizontal, path),
         .write_quit => {
             // only quit when the write actually succeeded
             if (try self.writeBuffer()) self.closeWindow();
         },
-        .edit => |path| try self.openFile(path),
+        .edit => |path| try self.openInCurrentWindow(path),
         .write_quit_force => {
             if (try self.writeBufferForce(true)) self.closeWindow();
         },
@@ -278,11 +360,12 @@ pub fn execCommand(self: *App, cmd: editor.ex_command.Command) !void {
             self.search_hl_active = false;
             try self.setMsg(try self.alloc.dupe(u8, ""));
         },
+        .git_review => try @import("git_review.zig").open(self),
         .help => try self.openKeymapPicker(),
         .goto_line => |ln| {
             // :<number> — vim: 1-based, clamped to the last line (:0
             // and :1 both land on the first line)
-            const target = @min(ln -| 1, self.cur().pt.lineCount() - 1);
+            const target = self.cur().pt.clampLine(ln -| 1);
             self.curCursor().* = self.cur().pt.lineStart(target);
             self.clearHover();
         },

@@ -34,10 +34,12 @@ const Workspace = App.Workspace;
 /// teardown — deleting a workspace / clearing the session deinits each
 /// stored buffer exactly once through this single path.
 pub fn deinitBuffer(self: *App, buf: *Buffer) void {
+    buf.search_index.deinit(self.alloc);
     buf.history.deinit();
     buf.pt.deinit();
     if (buf.disk) |*disk| disk.deinit(self.alloc);
     buf.folds.deinit(self.alloc);
+    buf.views.deinit(self.alloc);
     if (buf.spans_cache.len > 0) self.alloc.free(buf.spans_cache);
     if (buf.decors_cache.len > 0) self.alloc.free(buf.decors_cache);
     if (buf.markdown_arena) |*arena| arena.deinit();
@@ -73,6 +75,10 @@ fn closeTransientUi(self: *App) void {
 /// switchTo's cleanup (buffers.zig) plus teardownLsp and the scope
 /// animation/cache reset.
 fn afterWsActivate(self: *App) void {
+    if (self.ai.rail_open and !self.ai.agent_focus) {
+        self.ai.rail_restore_navigator = false;
+        self.prepareAiRail();
+    }
     // Compact navigator invariant: owning the keyboard also shows the peek.
     // Workspace slots store focus/filetree_active, so returning to a
     // workspace that was navigating its tree restores the visible drawer.
@@ -134,7 +140,8 @@ pub fn wsSwitchTo(self: *App, idx: usize) void {
 fn storeFiletree(self: *App, ws: *Workspace) void {
     ws.filetree_root = self.filetree_root;
     ws.filetree_rows = self.filetree_rows;
-    ws.filetree_active = self.filetree_active;
+    ws.filetree_active = self.filetree_active or
+        (self.ai.rail_open and !self.ai.agent_focus and self.ai.rail_restore_navigator);
     ws.filetree_sel = self.filetree_sel;
     ws.filetree_top = self.filetree_top;
     ws.focus = self.focus;
@@ -147,6 +154,7 @@ fn storeFiletree(self: *App, ws: *Workspace) void {
 /// load, before the slot's other fields are reset.
 fn loadFiletree(self: *App, ws: *Workspace) void {
     self.filetree_root = ws.filetree_root;
+    self.navigator_git.tree_dirty = true;
     self.filetree_rows = ws.filetree_rows;
     self.filetree_active = ws.filetree_active;
     self.filetree_sel = ws.filetree_sel;
@@ -213,7 +221,7 @@ pub fn wsNew(self: *App) !void {
         .pt = try buffer.PieceTable.init(self.alloc, ""),
         .history = buffer.History.init(self.alloc),
     });
-    try fresh_wins.append(self.alloc, .{ .buf = 0 });
+    try fresh_wins.append(self.alloc, .{ .buf = 0, .id = self.newWindowId() });
     const leaf = try self.alloc.create(WinNode);
     leaf.* = .{ .leaf = 0 };
     fresh_root = leaf;
@@ -390,7 +398,7 @@ pub fn wsKillSession(self: *App) !void {
         .pt = try buffer.PieceTable.init(self.alloc, ""),
         .history = buffer.History.init(self.alloc),
     });
-    try fresh_wins.append(self.alloc, .{ .buf = 0 });
+    try fresh_wins.append(self.alloc, .{ .buf = 0, .id = self.newWindowId() });
     const leaf = try self.alloc.create(WinNode);
     leaf.* = .{ .leaf = 0 };
     fresh_root = leaf;

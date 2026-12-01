@@ -176,10 +176,10 @@ fn spawnChildEnvCwd(io: Io, pty: *Pty, argv: []const []const u8, env_extra: ?[]c
     }
     const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast(&arg_ptrs);
 
-    var env_bufs: [12][256:0]u8 = undefined;
-    var env_ptrs: [13]?[*:0]const u8 = @splat(null);
+    var env_bufs: [13][256:0]u8 = undefined;
+    var env_ptrs: [14]?[*:0]const u8 = @splat(null);
     var nenv: usize = 0;
-    const base_env = [_][]const u8{ "TERM=xterm-256color", "PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/tmp" };
+    const base_env = [_][]const u8{ "TERM=xterm-256color", "PATH=/usr/bin:/bin:/usr/local/bin", "HOME=/tmp", "OZ_AGENT_DIR=" };
     outer: for (base_env) |e| {
         const key = e[0..(std.mem.indexOfScalar(u8, e, '=') orelse e.len)];
         if (env_extra) |extra| {
@@ -231,6 +231,7 @@ const Session = struct {
     io: Io,
     pty: Pty,
     pid: std.posix.pid_t,
+    agent_store: ?std.testing.TmpDir = null,
     // 1 MiB capture buffer: a single full-color frame of a syntax-highlighted
     // file is ~60KB (every cell carries two 38;2/48;2 SGR sequences), and a
     // session with LSP status frames + overlays can exceed 64KB. A full
@@ -267,30 +268,33 @@ const Session = struct {
         cols: u16,
         cwd: ?[]const u8,
     ) !Session {
+        var agent_store = std.testing.tmpDir(.{});
+        errdefer agent_store.cleanup();
+        var storage_path: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try agent_store.dir.realPath(io, &storage_path);
+        var storage_entry: [std.fs.max_path_bytes + 32]u8 = undefined;
+        const storage = try std.fmt.bufPrint(&storage_entry, "OZ_AGENT_DIR={s}", .{storage_path[0..path_len]});
+        const extra = env_extra orelse &.{};
+        var entries: std.ArrayList([]const u8) = .empty;
+        defer entries.deinit(std.testing.allocator);
+        try entries.appendSlice(std.testing.allocator, extra);
+        for (extra) |entry| {
+            if (std.mem.startsWith(u8, entry, "OZ_AGENT_DIR=")) break;
+        } else try entries.append(std.testing.allocator, storage);
         var pty = try Pty.openSize(rows, cols);
         errdefer pty.close();
-        const pid = spawnChildEnvCwd(io, &pty, argv, env_extra, cwd) catch |e| {
-            pty.close();
-            return e;
-        };
-        errdefer killPid(pid);
-        return .{ .io = io, .pty = pty, .pid = pid };
+        const pid = try spawnChildEnvCwd(io, &pty, argv, entries.items, cwd);
+        return .{ .io = io, .pty = pty, .pid = pid, .agent_store = agent_store };
     }
 
     /// Spawn with a specific cwd (git tests run inside a temp repo).
     fn spawnCwd(io: Io, argv: []const []const u8, cwd: []const u8) !Session {
-        var pty = try Pty.open();
-        errdefer pty.close();
-        const pid = spawnChildEnvCwd(io, &pty, argv, null, cwd) catch |e| {
-            pty.close();
-            return e;
-        };
-        errdefer killPid(pid);
-        return .{ .io = io, .pty = pty, .pid = pid };
+        return spawnEnvSizeCwd(io, argv, null, 24, 80, cwd);
     }
 
     fn close(self: *Session) void {
         self.pty.close();
+        if (self.agent_store) |*tmp| tmp.cleanup();
     }
 
     /// Send raw bytes to the editor's stdin (tty master).
@@ -1167,6 +1171,46 @@ fn gridWaitFor(sess: *Session, grid: *Grid, needle: []const u8, timeout_ms: i32)
     try std.testing.expect(grid.contains(needle));
 }
 
+/// Cursor position is shown once, in the status row. Check both numbers in
+/// the same rendered frame, with numeric boundaries (col 1 must not match 10).
+fn gridHasPosition(grid: *Grid, line: usize, col: usize) bool {
+    var line_buf: [40]u8 = undefined;
+    var col_buf: [40]u8 = undefined;
+    const ln = std.fmt.bufPrint(&line_buf, "line {d}/", .{line}) catch return false;
+    const cn = std.fmt.bufPrint(&col_buf, " col {d}", .{col}) catch return false;
+    const status = grid.rowText(grid.rows - 1);
+    if (std.mem.indexOf(u8, status, ln) == null) return false;
+    const at = std.mem.indexOf(u8, status, cn) orelse return false;
+    const end = at + cn.len;
+    return end == status.len or !std.ascii.isDigit(status[end]);
+}
+
+fn gridWaitPosition(sess: *Session, grid: *Grid, line: usize, col: usize, timeout_ms: i32) !void {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (!gridHasPosition(grid, line, col) and std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    if (!gridHasPosition(grid, line, col)) grid.dump();
+    try std.testing.expect(gridHasPosition(grid, line, col));
+}
+
+test "status position oracle: matches both exact numbers in the status frame" {
+    const a = std.testing.allocator;
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    grid.feed("\x1b[24;1H[NORMAL]  line 1/80 col 10");
+    try std.testing.expect(gridHasPosition(&grid, 1, 10));
+    try std.testing.expect(!gridHasPosition(&grid, 1, 1));
+    try std.testing.expect(!gridHasPosition(&grid, 11, 10));
+    grid.feed("\x1b[24;1H\x1b[2K[NORMAL]  line 11/80 col 1");
+    try std.testing.expect(gridHasPosition(&grid, 11, 1));
+    try std.testing.expect(!gridHasPosition(&grid, 1, 1));
+    try std.testing.expect(!gridHasPosition(&grid, 11, 10));
+}
+
 /// Parse the first visible `<label><n>ms` pair (label includes its trailing
 /// space, e.g. `"avg "` / `"p95 "`). Used to prove the Tools-tab latency text
 /// is a real number from the recorded samples, not a fabricated constant.
@@ -1251,8 +1295,8 @@ fn gridWaitRowContains(sess: *Session, grid: *Grid, row: usize, needle: []const 
 /// Buffer-tab body width from tabstrip.plan (fixed chrome 9, min 20,
 /// max 26) for an ASCII basename.
 fn tabBodyWidth(name_cells: usize) usize {
-    const want = 9 + name_cells;
-    return @min(@max(want, 20), 26);
+    const want = 7 + name_cells;
+    return @min(@max(want, 14), 26);
 }
 
 test "mouse: buffer tab click switches, close × closes, at 80/100/120" {
@@ -1293,8 +1337,7 @@ test "mouse: buffer tab click switches, close × closes, at 80/100/120" {
         try gridWaitFor(&sess, &grid, "MOUSE_B_MARK", 5000);
         try std.testing.expect(!grid.contains("MOUSE_A_MARK"));
 
-        const w_a = tabBodyWidth(std.fs.path.basename(path_a).len);
-        const x_b = w_a + 1;
+        const x_b = glyphCol(&grid, 0, "▏", 0) orelse return error.TestUnexpectedResult;
         const w_b = tabBodyWidth(std.fs.path.basename(path_b).len);
 
         // Click the first tab body → buffer A.
@@ -1312,7 +1355,7 @@ test "mouse: buffer tab click switches, close × closes, at 80/100/120" {
         try sess.send("\x1b");
         std.Io.sleep(io, .fromMilliseconds(250), .real) catch {};
         try gridWaitFor(&sess, &grid, "\u{25cf}", 3000);
-        try mouseClickAt(&sess, x_b + w_b - 3, 0);
+        try mouseClickAt(&sess, x_b + w_b - 2, 0);
         try gridWaitFor(&sess, &grid, "E37", 5000);
         try std.testing.expect(grid.contains("ZMOUSE_B_MARK"));
         try std.testing.expect(grid.contains("\u{25cf}"));
@@ -1325,6 +1368,39 @@ test "mouse: buffer tab click switches, close × closes, at 80/100/120" {
         const exit_code = try sess.commandAndWaitExit(":q!\r");
         try std.testing.expectEqual(@as(u32, 0), exit_code);
     }
+}
+
+test "mouse: closing the first tab preserves the active buffer for the next gt" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }, [_][]const u8{ "BODY_A\n", "BODY_B\n", "BODY_C\n" }) |name, data|
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, &.{}, 24, 120, dir_buf[0..dir_len]);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "BODY_A", 5000);
+    for ([_][]const u8{ ":e b.txt\r", ":e c.txt\r" }, [_][]const u8{ "BODY_B", "BODY_C" }) |cmd, marker| {
+        try sess.send(cmd);
+        try gridWaitFor(&sess, &grid, marker, 5000);
+    }
+    const first_close = glyphCol(&grid, 0, "×", 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(grid.contains("a.txt"));
+    try mouseClickAt(&sess, first_close, 0);
+    try gridWaitGone(&sess, &grid, "a.txt", 5000);
+    try std.testing.expect(grid.contains("BODY_C"));
+    try sess.send("gt");
+    try gridWaitFor(&sess, &grid, "BODY_B", 5000);
+    try sess.send("rX");
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try tmp.dir.readFileAlloc(io, "b.txt", alloc, .limited(1024));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("XODY_B\n", saved);
 }
 
 test "mouse: navigator tabs, filetree row, notes row, wheel move/clamp" {
@@ -1433,11 +1509,11 @@ test "mouse: split pane focuses and places cursor; separator/status are no-ops; 
     try gridWaitFor(&sess, &grid, "NORMAL", 8000);
     try gridWaitFor(&sess, &grid, "line1", 5000);
 
-    // :vs — vertical split (left 0..49, separator col 50, right 50..99).
+    // :vs — vertical split (left 0..49, separator col 50, right 51..99).
     try sess.send(":vs\r");
     var waited: i32 = 0;
     while (waited < 5000) : (waited += 100) {
-        const row = grid.rowText(2);
+        const row = grid.rowText(1);
         const first = std.mem.indexOf(u8, row, "line1");
         const second = if (first) |f| std.mem.indexOfPos(u8, row, f + 1, "line1") else null;
         if (first != null and second != null) break;
@@ -1446,33 +1522,35 @@ test "mouse: split pane focuses and places cursor; separator/status are no-ops; 
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(2), "│") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(1), "│") != null);
 
-    // Left pane click on line 3, text cell 2 (gutter=2 for 9 lines).
-    try mouseClickAt(&sess, 4, 4);
+    // Derive source origin from the rendered pane rather than gutter width.
+    const source_col = aiCellIndexOf(&grid, 3, "line3").?;
+    try mouseClickAt(&sess, source_col + 2, 3);
     try gridWaitFor(&sess, &grid, "line 3/9 col 2", 5000);
 
-    // Right pane click on line 5, text cell 1.
-    try mouseClickAt(&sess, 53, 6);
+    // Measure the actual right-hand source; its separator owns a cell too.
+    const right_text_col = (glyphCol(&grid, 5, "l", grid.cols / 2) orelse return error.TestUnexpectedResult) + 1;
+    try mouseClickAt(&sess, right_text_col, 5);
     try gridWaitFor(&sess, &grid, "line 5/9 col 1", 5000);
 
     // Clicking the separator must NOT resize or move the cursor (v1 no-op).
-    try mouseClickAt(&sess, 50, 6);
+    try mouseClickAt(&sess, 50, 5);
     std.Io.sleep(io, .fromMilliseconds(150), .real) catch {};
     try std.testing.expect(grid.contains("line 5/9 col 1"));
 
     // Wheel over the right pane: 3 lines per notch, clamped at the file end
     // and the file start without overflow.
-    try mouseWheelAt(&sess, 53, 6, 1);
+    try mouseWheelAt(&sess, right_text_col, 6, 1);
     try gridWaitFor(&sess, &grid, "line 8/9 col 1", 5000);
-    try mouseWheelAt(&sess, 53, 6, 1);
+    try mouseWheelAt(&sess, right_text_col, 6, 1);
     try gridWaitFor(&sess, &grid, "line 9/9 col 1", 5000);
-    for (0..5) |_| try mouseWheelAt(&sess, 53, 6, -1);
+    for (0..5) |_| try mouseWheelAt(&sess, right_text_col, 6, -1);
     try gridWaitFor(&sess, &grid, "line 1/9 col 1", 5000);
 
     // Cursor placement: click line 2 cell 3 in the LEFT pane, insert Q at the
     // mapped byte (line2: l/i/n/e/2 → insert before 'e').
-    try mouseClickAt(&sess, 5, 3);
+    try mouseClickAt(&sess, source_col + 3, 2);
     try gridWaitFor(&sess, &grid, "line 2/9 col 3", 5000);
     try sess.send("iQ");
     std.Io.sleep(io, .fromMilliseconds(150), .real) catch {};
@@ -1481,7 +1559,7 @@ test "mouse: split pane focuses and places cursor; separator/status are no-ops; 
     try gridWaitFor(&sess, &grid, "linQe2", 5000);
 
     // Right pane click line 5 cell 1 → insert R after 'l'.
-    try mouseClickAt(&sess, 53, 6);
+    try mouseClickAt(&sess, right_text_col, 5);
     try gridWaitFor(&sess, &grid, "line 5/9 col 1", 5000);
     try sess.send("iR");
     std.Io.sleep(io, .fromMilliseconds(150), .real) catch {};
@@ -1547,14 +1625,14 @@ test "mouse: AI thread row attach, workbox tabs, prompt focus, transcript wheel"
     try sess.send("\t");
     try sess.send("n");
     try gridWaitFor(&sess, &grid, "thread 2", 5000);
-    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(30), "thread 2", 3000);
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 3000);
 
     // Click thread 1 in the rail's thread list (row 2) → attach it.
     try mouseClickAt(&sess, rail_col + 4, 2);
-    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(30), "thread 1", 5000);
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 1", 5000);
 
     // Workbox tab clicks: tools then chat.
-    const tabs_row = aiTabsRow(30);
+    const tabs_row = aiTabsRow(&grid);
     const tools_col = aiCellIndexOf(&grid, tabs_row, "tools").?;
     try mouseClickAt(&sess, tools_col + 1, tabs_row);
     try gridWaitFor(&sess, &grid, "no tool calls yet", 5000);
@@ -1571,7 +1649,7 @@ test "mouse: AI thread row attach, workbox tabs, prompt focus, transcript wheel"
     try frame.expectNoHorizontalOverflow(&grid, 120);
 
     // Wheel over the transcript (3 rows/notch): scroll up to the first line.
-    for (0..7) |_| try mouseWheelAt(&sess, rail_col + 5, aiTabsSepRow(30) + 1, -1);
+    for (0..7) |_| try mouseWheelAt(&sess, rail_col + 5, aiTabsSepRow(&grid) + 1, -1);
     try gridWaitFor(&sess, &grid, "L00 reply", 5000);
     try std.testing.expect(grid.contains("NORMAL"));
 
@@ -1637,7 +1715,7 @@ test "mouse: approve/reject buttons act on the real pending edit and keep disk u
 
     // Click the Changes tab (real workbox tab target), then the Approve
     // button's visible label ("approve" is inside the expanded target).
-    const tabs_row = aiTabsRow(30);
+    const tabs_row = aiTabsRow(&grid);
     try mouseClickAt(&sess, aiCellIndexOf(&grid, tabs_row, "changes").? + 1, tabs_row);
     try gridWaitFor(&sess, &grid, "[a] approve", 5000);
     const approve_cell = aiFindCell(&grid, "[a] approve") orelse return error.TestUnexpectedResult;
@@ -1651,7 +1729,7 @@ test "mouse: approve/reject buttons act on the real pending edit and keep disk u
 
     // Stage a second edit through the prompt (mouse focus). The prompt only
     // exists on the Chat tab, so click Chat first, then the prompt row.
-    const tabs_row2 = aiTabsRow(30);
+    const tabs_row2 = aiTabsRow(&grid);
     try mouseClickAt(&sess, aiCellIndexOf(&grid, tabs_row2, "chat").? + 1, tabs_row2);
     try gridWaitFor(&sess, &grid, "❯ ", 5000);
     try mouseClickAt(&sess, rail_col + 6, aiPromptRow(30));
@@ -1718,10 +1796,8 @@ test "mouse: reporting lifecycle restores the terminal; Alt+r stays clean; no hi
     try std.testing.expect(!grid.contains("info("));
     try std.testing.expect(!grid.contains("couldn't write uri"));
 
-    // Esc returns keyboard focus to the editor; clicking the visible
-    // terminal again focuses it (click target is the overlay rect).
-    try sess.send("\x1b");
-    std.Io.sleep(io, .fromMilliseconds(250), .real) catch {};
+    // Click outside the terminal to blur it, then inside to refocus it.
+    try termClickEditor(&sess, &grid);
     try mouseClickAt(&sess, 20, 10);
     try sess.send("printf 'MOUSE_TERM_%s\\n' FOCUS\r");
     try gridWaitFor(&sess, &grid, "MOUSE_TERM_FOCUS", 8000);
@@ -1878,6 +1954,25 @@ test "text regression: Unicode ranges and reversed selections save exact bytes" 
         .{ .initial = "abcd\n", .keys = "$dFa", .expected = "\n" },
         .{ .initial = "你好世界\n", .keys = "$dF好", .expected = "你\n" },
         .{ .initial = "one\ntwo\nthree\nfour\n", .keys = "jjVkd", .expected = "one\nfour\n" },
+        // forward t includes the landing character (one before the target);
+        // backward T stays exclusive (one after the target is NOT removed).
+        .{ .initial = "stdout_buffer\n", .keys = "llldt_", .expected = "std_buffer\n" },
+        .{ .initial = "stdout_buffer\n", .keys = "lllct_X\x1b", .expected = "stdX_buffer\n" },
+        .{ .initial = "stdout_buffer\n", .keys = "lllyt_$p", .expected = "stdout_bufferout\n" },
+        .{ .initial = "abc_def\n", .keys = "lllllldT_", .expected = "abc_f\n" },
+        // a missing target is NOT the same as an adjacent target: no-op.
+        .{ .initial = "stdout_buffer\n", .keys = "llldtZ", .expected = "stdout_buffer\n" },
+        // the target immediately after the cursor makes t land on the cursor;
+        // the operator still deletes the character under it.
+        .{ .initial = "stdout_buffer\n", .keys = "llldtu", .expected = "stdut_buffer\n" },
+        // count = the count-th match (operator aborts when it does not exist).
+        .{ .initial = "aXbXcX\n", .keys = "d2tX", .expected = "XcX\n" },
+        .{ .initial = "aXbXcX\n", .keys = "d4tX", .expected = "aXbXcX\n" },
+        .{ .initial = "a,b,c,\n", .keys = "d2t,", .expected = ",c,\n" },
+        // UTF-8: the landing character is a whole codepoint, not one byte.
+        .{ .initial = "你好🙂世\n", .keys = "dt世", .expected = "世\n" },
+        // CRLF: the range never eats the terminator.
+        .{ .initial = "stdout_buffer\r\n", .keys = "llldt_", .expected = "std_buffer\r\n" },
     };
     for (cases, 0..) |case, index| {
         var name_buf: [128:0]u8 = undefined;
@@ -1895,7 +1990,16 @@ test "text regression: Unicode ranges and reversed selections save exact bytes" 
         var grid = try Grid.initSizedCols(alloc, 30, 120);
         defer grid.deinit(alloc);
         try gridWaitFor(&sess, &grid, "NORMAL", 8000);
-        try sess.send(case.keys);
+        if (std.mem.cutSuffix(u8, case.keys, "\x1b")) |edit_keys| {
+            // Observe Insert first so the startup Normal frame cannot satisfy
+            // the wait for Esc. A following ':' in the same PTY read is Alt+:.
+            try sess.send(edit_keys);
+            try gridWaitRowContains(&sess, &grid, grid.rows - 1, "[INSERT]", 4000);
+            try sess.send("\x1b");
+            try gridWaitRowContains(&sess, &grid, grid.rows - 1, "[NORMAL]", 4000);
+        } else {
+            try sess.send(case.keys);
+        }
         try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
         const saved = try std.Io.Dir.cwd().readFileAlloc(io, name, alloc, .limited(1024));
         defer alloc.free(saved);
@@ -1931,6 +2035,63 @@ test "text regression: vertical movement then insert preserves UTF-8" {
     const saved = try std.Io.Dir.cwd().readFileAlloc(io, name, alloc, .limited(1024));
     defer alloc.free(saved);
     try std.testing.expectEqualStrings("ab\nX你好\n", saved);
+}
+
+test "text regression: enclosing bracket pair contains the cursor" {
+    // Issue #17: with the cursor on the space before the outer ')' of
+    // "for (args.iterate().next() != null ) |arg| {", di( must delete the
+    // OUTER pair's content, not the already-closed `.next(` pair.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var name_buf: [192:0]u8 = undefined;
+    const name = try bufPrintZ(&name_buf, "/tmp/oz_e2e_{d}_{d}_bracket.txt", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "for (args.iterate().next() != null ) |arg| {\n");
+    }
+    var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, name }, null, 24, 120);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "args.iterate().next()", 8000);
+
+    // f) -> first ')' (of iterate()), ';' -> ') of next(', ';' -> outer ')',
+    // h -> the space before it (byte 34). Then di(.
+    try sess.send("f);;hdi(");
+    try gridWaitFor(&sess, &grid, "for () |arg| {", 4000);
+    try gridWaitGone(&sess, &grid, "args.iterate()", 4000);
+
+    // undo restores the line, redo deletes the same enclosing range.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "args.iterate().next()", 4000);
+    try sess.send("\x12"); // Ctrl-R
+    try gridWaitFor(&sess, &grid, "for () |arg| {", 4000);
+
+    // yi( yanks the same enclosing content; $p proves the exact register
+    // bytes including the trailing space before the outer ')'.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "args.iterate().next()", 4000);
+    try sess.send("f);;hyi($p");
+    try gridWaitFor(&sess, &grid, "{args.iterate().next() != null ", 4000);
+
+    // Undo the put, then ci( on the same spot: the changed range is the
+    // enclosing content and the sentinel lands inside the parentheses.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "for (args.iterate().next() != null ) |arg| {", 4000);
+    try sess.send("0f);;hci(X\x1b");
+    try gridWaitFor(&sess, &grid, "for (X) |arg| {", 4000);
+    try gridWaitGone(&sess, &grid, "INSERT", 4000);
+    try gridWaitFor(&sess, &grid, "NORMAL", 4000);
+
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, name, alloc, .limited(1024));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("for (X) |arg| {\n", saved);
 }
 
 test "insert text in insert mode, esc back to normal" {
@@ -3612,6 +3773,54 @@ test "vim editing keys: x X D C S r ~ J >>" {
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
+test "operator parsing: counts and dot after yanks change the expected file bytes" {
+    const lines = "1\n2\n3\n4\n5\n6\n7\n8\n";
+    const words = "one two three four five six seven eight\n";
+    const cases = [_]struct { text: []const u8, keys: []const u8, want: []const u8 }{
+        .{ .text = lines, .keys = "2d3d", .want = "7\n8\n" },
+        .{ .text = lines, .keys = "6dd", .want = "7\n8\n" },
+        .{ .text = lines, .keys = "d6d", .want = "7\n8\n" },
+        .{ .text = words, .keys = "2d3w", .want = "seven eight\n" },
+        .{ .text = "a b c d e f g h i j\n", .keys = "2d2w.", .want = "i j\n" },
+        .{ .text = "abc def\n", .keys = "w2d0", .want = "def\n" },
+        .{ .text = "aXb\n", .keys = "d2fX", .want = "aXb\n" },
+        .{ .text = "aXbXcXdXeXfZ\n", .keys = "2d3fX", .want = "aXbXcXdXeXfZ\n" },
+        .{ .text = "aXbXcXdXeXfXgZ\n", .keys = "2d3fX", .want = "gZ\n" },
+        .{ .text = lines, .keys = "dddfZ.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "dddtZ.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "dddFZ.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "dddTZ.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "dd2d3fZ.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "ddyy.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "ddyw.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "ddyiw.", .want = "3\n4\n5\n6\n7\n8\n" },
+        .{ .text = lines, .keys = "ddVy.", .want = "3\n4\n5\n6\n7\n8\n" },
+    };
+    for (cases) |case| try erEditorFileCase(std.testing.io, std.testing.allocator, "operator counts and yank repeat", ".txt", case.text, case.keys, case.want);
+}
+
+test "Normal counted J: inclusive range, separators, cursor, undo and repeat" {
+    const cases = [_]struct { initial: []const u8, keys: []const u8, want: []const u8 }{
+        .{ .initial = "1\n2\n3\n4", .keys = "4J", .want = "1 2 3 4" },
+        .{ .initial = "a\nb\nc\n", .keys = "J", .want = "a b\nc\n" },
+        .{ .initial = "a\nb\nc\n", .keys = "1J", .want = "a b\nc\n" },
+        .{ .initial = "a\nb\nc\n", .keys = "2J", .want = "a b\nc\n" },
+        .{ .initial = "keep\n1\n2\n3\n4\n5\n", .keys = "j4J", .want = "keep\n1 2 3 4\n5\n" },
+        .{ .initial = "a\r\n\tb \r\n  中\r\nd\r\n", .keys = "999999999J", .want = "a b 中 d\r\n" },
+        .{ .initial = "a\n", .keys = "4J", .want = "a\n" },
+        .{ .initial = "a\n\n\tb\n  )\n", .keys = "4J", .want = "a b)\n" },
+        .{ .initial = "a\nb\nc\nd\n", .keys = "4Jx", .want = "a b cd\n" },
+        .{ .initial = "Ae\u{0301}\n\nZ\n", .keys = "JrX", .want = "AX\nZ\n" },
+        .{ .initial = "Ae\u{0301}\n\nZ\n", .keys = "Jx", .want = "A\nZ\n" },
+        .{ .initial = "A\r\ne\u{0301}\r\n \t\r\nZ\r\n", .keys = "3JrX", .want = "A X\r\nZ\r\n" },
+        .{ .initial = "A👩🏽‍🚀\n\nend\n", .keys = "Jx", .want = "A\nend\n" },
+        .{ .initial = "1\n  2\n3\n4\n", .keys = "4Ju", .want = "1\n  2\n3\n4\n" },
+        .{ .initial = "1\n  2\n3\n4\n", .keys = "4Ju\x12", .want = "1 2 3 4\n" },
+        .{ .initial = "1\n2\n3\n4\n5\n6\n7\n8\n", .keys = "4Jj.", .want = "1 2 3 4\n5 6 7 8\n" },
+    };
+    for (cases) |case| try erEditorFileCase(std.testing.io, std.testing.allocator, "counted J", ".txt", case.initial, case.keys, case.want);
+}
+
 test "dashboard shows recent files; Enter reopens" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -4004,6 +4213,53 @@ test "grep picker: fixed-size panel with split syntax preview" {
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
+/// Navigate using the actual highlighted filename, not the repository's
+/// directory/file count. Await each selection change before sending another j.
+fn selectTreeEntryByName(sess: *Session, grid: *Grid, name: []const u8) !void {
+    try sess.send("gg");
+    try gridSettle(sess, grid, 50, 3000);
+    for (0..200) |_| {
+        for (navBodyRow()..grid.rows - 1) |row| {
+            if (aiCellIndexOf(grid, row, name)) |col| {
+                if (aiCellBg(grid, row, col) != navSelectedBg()) continue;
+                const rendered = grid.rowText(row);
+                const at = std.mem.indexOf(u8, rendered, name) orelse continue;
+                const end = at + name.len;
+                // Reject earlier-sorting lookalikes such as 00-README.md
+                // and README.md.bak rather than accepting a substring.
+                if ((at == 0 or rendered[at - 1] == ' ') and
+                    (end == rendered.len or rendered[end] == ' ')) return;
+            }
+        }
+        const before_row = grid.row;
+        var before_text: [1024]u8 = undefined;
+        const text = grid.rowText(before_row);
+        std.debug.assert(text.len <= before_text.len);
+        @memcpy(before_text[0..text.len], text);
+        const before_len = text.len;
+        try sess.send("j");
+        const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + 3000 * std.time.ns_per_ms;
+        var changed = false;
+        while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+            const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 100);
+            if (n == 0) continue;
+            sess.used += n;
+            grid.feed(sess.out[sess.used - n .. sess.used]);
+            if (grid.row != before_row or !std.mem.eql(u8, before_text[0..before_len], grid.rowText(before_row))) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) break;
+        // A cursor-addressing command can occur in the middle of a frame;
+        // drain its remainder before inspecting the selected label.
+        try gridSettle(sess, grid, 50, 3000);
+    }
+    std.debug.print("file tree entry not selected: {s}\n", .{name});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
 test "file tree: <leader>e shows files, Enter opens one" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -4037,12 +4293,11 @@ test "file tree: <leader>e shows files, Enter opens one" {
     }
     try std.testing.expect(grid.contains("NORMAL"));
 
-    // <leader>e opens the tree; title + an early entry appear. The tree is
-    // now a real directory tree: first level is dirs-first sorted (docs/,
-    // src/, test/), so the first row is a directory, not DESIGN.md.
+    // <leader>e opens the tree. Directories precede files regardless of
+    // additional repository entries; choose docs by name before expanding.
     try sess.send(" e");
     waited = 0;
-    while (!grid.contains("Files") or !grid.contains("build.zig")) {
+    while (!grid.contains("Files")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -4053,13 +4308,11 @@ test "file tree: <leader>e shows files, Enter opens one" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     try std.testing.expect(grid.contains("Files"));
-    try std.testing.expect(grid.contains("build.zig"));
-    // dirs come first: the first content row is a directory with the
-    // closed folder glyph; "docs" is the first sorted first-level dir.
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(navBodyRow()), "docs") != null);
+    try std.testing.expect(rowContains(&grid, navBodyRow(), "\u{f07b}"));
     // nvim/snacks geometry: border, one padding cell (the cursor sits here),
     // then the tree branch and the icon — cursor and glyph never share a cell.
-    try std.testing.expect(std.mem.startsWith(u8, grid.rowText(navBodyRow()), "│ ├╴"));
+    try std.testing.expect(std.mem.startsWith(u8, grid.rowText(navBodyRow()), "  ├╴"));
+    try selectTreeEntryByName(&sess, &grid, "docs");
 
     // Enter on the selected directory (docs) expands it — its only child
     // (workspace-plan) appears, and the folder glyph flips open
@@ -4093,11 +4346,11 @@ test "file tree: <leader>e shows files, Enter opens one" {
     }
     try std.testing.expect(!grid.contains("workspace-plan"));
 
-    // j × 5 → DESIGN.md (first-level file); Enter opens it but KEEPS the
+    // Select DESIGN.md by name; Enter opens it but KEEPS the
     // tree open — only <space>e (toggle) or Esc close it; focus returns to
     // the buffer so typing edits the file.
-    // dirs-first first level: docs, patches, src, test, tools, DESIGN.md.
-    try sess.send("jjjjj\r");
+    try selectTreeEntryByName(&sess, &grid, "DESIGN.md");
+    try sess.send("\r");
     waited = 0;
     while (!grid.contains("# oz") or !grid.contains("NORMAL")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
@@ -4110,6 +4363,7 @@ test "file tree: <leader>e shows files, Enter opens one" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     try std.testing.expect(grid.contains("# oz")); // DESIGN.md header (ASCII part)
+    try std.testing.expect(rowContains(&grid, 0, "DESIGN.md"));
     try std.testing.expect(navCompactRailVisible(&grid)); // rail stays after Enter
 
     // <space>e toggles the tree closed (and is the only toggle)
@@ -4309,6 +4563,126 @@ test "multi-buffer: :e opens a tab, gt/:bn switch, :bd closes" {
         const start = if (idx) |i| i -| 300 else sess.used -| 2000;
         std.debug.print("GIT EXIT DUMP code={d}:\n{s}\n", .{ exit_code, sess.out[start..sess.used] });
     }
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+test "buffers: switching restores each window's cursor and viewport" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [128:0]u8 = undefined;
+    const dir = try bufPrintZ(&dir_buf, "/tmp/oz_e2e_{d}_{d}view", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDir(io, dir, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var a_buf: [160:0]u8 = undefined;
+    const a = try bufPrintZ(&a_buf, "{s}/long.txt", .{dir});
+    var b_buf: [160:0]u8 = undefined;
+    const b = try bufPrintZ(&b_buf, "{s}/short.txt", .{dir});
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, a, .{ .truncate = true });
+        defer f.close(io);
+        var text: [512]u8 = undefined;
+        var used: usize = 0;
+        var i: usize = 1;
+        while (i <= 60) : (i += 1) {
+            used += (try std.fmt.bufPrint(text[used..], "L{d:0>2}\n", .{i})).len;
+        }
+        try f.writeStreamingAll(io, text[0..used]);
+    }
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, b, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "BBB\n");
+    }
+
+    var sess = try Session.spawn(io, &.{ oz_exe_path, a });
+    defer sess.close();
+    defer killPid(sess.pid);
+
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "L01", 5000);
+
+    // Line 20 with the view pinned to it: cursor and viewport are now both
+    // distinguishable from the startup top-of-file position.
+    try sess.send("19jzt");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try gridWaitGone(&sess, &grid, "L01", 5000);
+    try std.testing.expect(rowContains(&grid, 1, "L20"));
+
+    // :e opens the short buffer; :bp returns and must restore BOTH the
+    // cursor line and the viewport top (L01 stays out of sight).
+    var cmd_buf: [320]u8 = undefined;
+    const open_b = try std.fmt.bufPrint(&cmd_buf, ":e {s}\r", .{b});
+    try sess.send(open_b);
+    try gridWaitFor(&sess, &grid, "line 1/2", 5000);
+    try gridWaitFor(&sess, &grid, "BBB", 5000);
+    try sess.send(":bp\r");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try std.testing.expect(!grid.contains("L01"));
+    try std.testing.expect(rowContains(&grid, 1, "L20"));
+
+    // :bn / :bp round-trip: the short buffer's own position is remembered
+    // too (no stale cursor from the long buffer leaking in).
+    try sess.send(":bn\r");
+    try gridWaitFor(&sess, &grid, "line 1/2", 5000);
+    try sess.send(":bp\r");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try std.testing.expect(rowContains(&grid, 1, "L20"));
+
+    // gt cycles through the buffer list and shares the same switch path.
+    try sess.send("gt");
+    try gridWaitFor(&sess, &grid, "BBB", 5000);
+    try sess.send("gt");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try std.testing.expect(!grid.contains("L01"));
+    try std.testing.expect(rowContains(&grid, 1, "L20"));
+
+    // Two splits on the same buffer keep independent positions: the right
+    // window moves to line 40, the left changes buffer and comes back.
+    try sess.send(":vs\r");
+    var waited: i32 = 0;
+    while (true) {
+        const row = grid.rowText(1);
+        const first = std.mem.indexOf(u8, row, "L20");
+        const second = if (first) |f| std.mem.indexOfPos(u8, row, f + 1, "L20") else null;
+        if (first != null and second != null) break;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 100);
+        if (n == 0) {
+            waited += 100;
+            if (waited >= 5000) break;
+            continue;
+        }
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(1), "L20") != null);
+    // focused right window (copied at line 20) moves to line 40 and pins it
+    // to the top
+    try sess.send("20jzt");
+    try gridWaitFor(&sess, &grid, "line 40/61", 5000);
+    try std.testing.expect(rowContains(&grid, 1, "L40"));
+    // left window (line 20) switches away and back; the right window's
+    // position must not be disturbed
+    try sess.send("\x17h");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try sess.send(open_b);
+    try gridWaitFor(&sess, &grid, "line 1/2", 5000);
+    try sess.send(":bp\r");
+    try gridWaitFor(&sess, &grid, "line 20/61", 5000);
+    try std.testing.expect(rowContains(&grid, 1, "L20"));
+    try std.testing.expect(rowContains(&grid, 1, "L40"));
+    // back to the right window: still line 40 with L40 at the top
+    try sess.send("\x17l");
+    try gridWaitFor(&sess, &grid, "line 40/61", 5000);
+    try std.testing.expect(rowContains(&grid, 1, "L40"));
+
+    const exit_code = try sess.commandAndWaitExit(":qa\r");
+    if (exit_code != 0) std.debug.print("view-state e2e exit {d}\n", .{exit_code});
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
@@ -4742,6 +5116,45 @@ test "tree-sitter: zig keywords/comments/strings get syntax colors" {
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
+test "markdown: large documents render across viewports and recover after crossing the size limit" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const head = "# Large document\n\n- [x] **top styled**\n\n";
+    const tail = "\n\n## Last section\n\n**tail styled**\n\nTail sentinel";
+    const source = try a.alloc(u8, 1024 * 1024);
+    defer a.free(source);
+    @memcpy(source[0..head.len], head);
+    @memcpy(source[source.len - tail.len ..], tail);
+    const padding = source[head.len .. source.len - tail.len];
+    for (padding, 0..) |*byte, i| byte.* = if (i % 128 >= 126) '\n' else 'x';
+
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawn(io, &.{ oz_exe_path, path });
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "top styled", 5000);
+    try std.testing.expect(grid.contains("\u{f046}"));
+    try std.testing.expect(!grid.contains("**top styled**"));
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "Tail sentinel", 5000);
+    try std.testing.expect(grid.contains("tail styled"));
+    try std.testing.expect(!grid.contains("**tail styled**"));
+
+    try sess.send("A!\x1b");
+    try gridWaitFor(&sess, &grid, "Tail sentinel!", 5000);
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try std.testing.expect(grid.contains("**tail styled**"));
+    try sess.send("u");
+    try gridWaitGone(&sess, &grid, "Tail sentinel!", 5000);
+    try gridWaitGone(&sess, &grid, "**tail styled**", 5000);
+    try std.testing.expect(grid.contains("tail styled"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+}
+
 test "markdown: inline rendering with conceal, injection and decorations" {
     // M4 markdown 内联渲染: block + inline highlight via the two-grammar
     // injection, fence content in the fence's language, and conceal of the
@@ -4864,6 +5277,396 @@ test "markdown: inline rendering with conceal, injection and decorations" {
         std.debug.print("MD EXIT DUMP code={d}:\n{s}\n", .{ exit_code, sess.out[start..sess.used] });
     }
     try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+fn expectMarkdownRowDivider(grid: *const Grid, header_row: usize, divider_row: usize, left: usize) !void {
+    for (left..grid.cols) |col| {
+        try std.testing.expectEqualStrings(frame.cellText(grid, header_row, col), frame.cellText(grid, divider_row, col));
+    }
+}
+
+test "markdown: wide tables wrap inside aligned borders and reflow on resize" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const source =
+        \\# Checklist
+        \\
+        \\| ID | Details | Status |
+        \\| --- | :--- | ---: |
+        \\| oz | **Canary** verify 中文日志 and keep reading until TARGET appears. | READY |
+        \\| qa | Check alerts. | OK |
+        \\
+        \\End of checklist.
+        \\
+    ;
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 24, 44, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 44);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "End of checklist.", 5000);
+    const top = aiFindCell(&grid, "┌") orelse return error.TestUnexpectedResult;
+    const bottom = aiFindCell(&grid, "└") orelse return error.TestUnexpectedResult;
+    const header_break = aiFindCell(&grid, "├") orelse return error.TestUnexpectedResult;
+    const first_body = aiFindCell(&grid, "Canary") orelse return error.TestUnexpectedResult;
+    const target = aiFindCell(&grid, "TARGET") orelse return error.TestUnexpectedResult;
+    const next_body = aiFindCell(&grid, "Check alerts.") orelse return error.TestUnexpectedResult;
+    const body_break = next_body.row - 1;
+    try std.testing.expect(target.row > first_body.row);
+    try std.testing.expect(target.row < body_break);
+    try std.testing.expect(grid.contains("中文日志"));
+    try std.testing.expect(!grid.contains("**Canary**"));
+    try std.testing.expectEqualStrings("┐", frame.cellText(&grid, top.row, 42));
+    try std.testing.expectEqualStrings("┘", frame.cellText(&grid, bottom.row, 42));
+    try expectMarkdownRowDivider(&grid, header_break.row, body_break, top.col);
+    var joins: usize = 0;
+    for (top.col..44) |col| {
+        const cap = frame.cellText(&grid, top.row, col);
+        if (std.mem.eql(u8, cap, "┬")) joins += 1;
+        const body_rule: []const u8 = if (std.mem.eql(u8, cap, "┌") or std.mem.eql(u8, cap, "┬") or std.mem.eql(u8, cap, "┐")) "│" else continue;
+        for (top.row + 1..bottom.row) |row| {
+            if (row == header_break.row or row == body_break) continue;
+            try std.testing.expectEqualStrings(body_rule, frame.cellText(&grid, row, col));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), joins);
+
+    // Clicking a continuation row must target the source byte it displays.
+    try mouseClickAt(&sess, target.col, target.row);
+    try sess.send("rZ");
+    try gridWaitFor(&sess, &grid, "ZARGET", 5000);
+    try std.testing.expectEqualStrings("│", frame.cellText(&grid, target.row, 42));
+    // The virtual divider must not shift mouse hits into the next body row.
+    try mouseClickAt(&sess, next_body.col, next_body.row);
+    try sess.send("rX");
+    try gridWaitFor(&sess, &grid, "Xheck alerts.", 5000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "Check alerts.", 5000);
+    try sess.send("gg");
+    try gridWaitFor(&sess, &grid, "# Checklist", 5000);
+
+    const size = Winsize{ .ws_row = 24, .ws_col = 110, .ws_xpixel = 1100, .ws_ypixel = 480 };
+    _ = linux.ioctl(sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+    var wide = try Grid.initSizedCols(alloc, 24, 110);
+    defer wide.deinit(alloc);
+    try gridWaitFor(&sess, &wide, "End of checklist.", 5000);
+    const wide_first = aiFindCell(&wide, "Canary") orelse return error.TestUnexpectedResult;
+    const wide_target = aiFindCell(&wide, "ZARGET") orelse return error.TestUnexpectedResult;
+    const wide_next = aiFindCell(&wide, "Check alerts.") orelse return error.TestUnexpectedResult;
+    const wide_header_break = aiFindCell(&wide, "├") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(wide_first.row, wide_target.row);
+    try std.testing.expectEqual(wide_first.row + 2, wide_next.row);
+    try expectMarkdownRowDivider(&wide, wide_header_break.row, wide_next.row - 1, wide_header_break.col);
+    try std.testing.expect(wide.contains("┘"));
+
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1024));
+    defer alloc.free(saved);
+    const expected = try std.mem.replaceOwned(u8, alloc, source, "TARGET", "ZARGET");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, saved);
+}
+
+test "markdown: table widths include rows beyond the viewport" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var source = std.ArrayList(u8).empty;
+    defer source.deinit(alloc);
+    try source.appendSlice(alloc, "# Checklist\n\n| ID | Notes |\n| --- | --- |\n");
+    for (0..64) |_| try source.appendSlice(alloc, "| a | short |\n");
+    try source.appendSlice(alloc, "| z | tail-marker and a wide note that needs several lines in this terminal pane. |\n\nEnd of table.\n");
+
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source.items);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 18, 40, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 18, 40);
+    defer grid.deinit(alloc);
+
+    try gridWaitFor(&sess, &grid, "┐", 5000);
+    const start = aiFindCell(&grid, "┌") orelse return error.TestUnexpectedResult;
+    const divider = aiFindCell(&grid, "┬") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("┐", frame.cellText(&grid, start.row, 38));
+    try std.testing.expect(!grid.contains("tail-marker"));
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "End of table.", 5000);
+    const tail = aiFindCell(&grid, "tail-marker") orelse return error.TestUnexpectedResult;
+    const bottom = aiFindCell(&grid, "└") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("│", frame.cellText(&grid, tail.row, divider.col));
+    try std.testing.expectEqualStrings("│", frame.cellText(&grid, tail.row, 38));
+    try std.testing.expectEqualStrings("┴", frame.cellText(&grid, bottom.row, divider.col));
+    try std.testing.expectEqualStrings("┘", frame.cellText(&grid, bottom.row, 38));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+}
+
+test "markdown: four-column table rules stay on single rows after narrowing the terminal" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const source =
+        \\# Runbook
+        \\
+        \\| 分类 | 场景 | 操作步骤 | 完成标准 |
+        \\| --- | --- | --- | --- |
+        \\| 服务 | 发布 | 先检查服务状态，再处理实例。 Start with the canary deployment and wait for it to become healthy before continuing with the rest of the deployment. | 确认流量恢复并检查日志。 Check that the service has returned to its normal request rate, that alerts are quiet, and that the rollout is complete. |
+        \\| 服务 | 回滚 | Review the last known working version. | Confirm the previous revision is healthy. |
+        \\
+        \\End of runbook.
+        \\
+    ;
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 26, 150, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+
+    for ([_]u16{ 150, 124, 91 }, 0..) |cols, i| {
+        if (i != 0) {
+            const size = Winsize{ .ws_row = 26, .ws_col = cols, .ws_xpixel = cols * 10, .ws_ypixel = 520 };
+            _ = linux.ioctl(sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+        }
+        var grid = try Grid.initSizedCols(alloc, 26, cols);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "End of runbook.", 5000);
+
+        const top = aiFindCell(&grid, "┌") orelse return error.TestUnexpectedResult;
+        const header = aiFindCell(&grid, "分类") orelse return error.TestUnexpectedResult;
+        const middle = aiFindCell(&grid, "├") orelse return error.TestUnexpectedResult;
+        const bottom = aiFindCell(&grid, "└") orelse return error.TestUnexpectedResult;
+        const second_body = aiFindCell(&grid, "回滚") orelse return error.TestUnexpectedResult;
+        const body_break = second_body.row - 1;
+        try std.testing.expectEqual(top.row + 1, header.row);
+        try std.testing.expectEqual(header.row + 1, middle.row);
+        const right = cols - 2;
+        try std.testing.expectEqualStrings("┐", frame.cellText(&grid, top.row, right));
+        try std.testing.expectEqualStrings("┤", frame.cellText(&grid, middle.row, right));
+        try expectMarkdownRowDivider(&grid, middle.row, body_break, top.col);
+        try std.testing.expectEqualStrings("┘", frame.cellText(&grid, bottom.row, right));
+        for (top.row..bottom.row + 1) |row| {
+            const margin = frame.cellText(&grid, row, cols - 1);
+            try std.testing.expect(margin.len == 0 or std.mem.eql(u8, margin, " "));
+            if (row != top.row and row != middle.row and row != body_break and row != bottom.row)
+                try std.testing.expectEqualStrings("│", frame.cellText(&grid, row, right));
+        }
+        var joins: usize = 0;
+        for (top.col + 1..right) |col| {
+            if (!std.mem.eql(u8, frame.cellText(&grid, top.row, col), "┬")) continue;
+            joins += 1;
+            try std.testing.expectEqualStrings("│", frame.cellText(&grid, header.row, col));
+            try std.testing.expectEqualStrings("┼", frame.cellText(&grid, middle.row, col));
+            try std.testing.expectEqualStrings("┴", frame.cellText(&grid, bottom.row, col));
+        }
+        try std.testing.expectEqual(@as(usize, 3), joins);
+    }
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+}
+
+test "markdown: i opens a cell editor with live lists, one undo and safe source" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const source = "# Checklist\n\n| ID | Details | Status |\n| --- | --- | --- |\n| oz | draft | ready |\n| qa | Follow up | waiting |\n\nTail of checklist.\n";
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 30, 64, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 64);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "Tail of checklist.", 5000);
+
+    try sess.send("4jfdi");
+    try gridWaitFor(&sess, &grid, "Edit cell", 5000);
+    const panel = aiFindCell(&grid, "Edit cell") orelse return error.TestUnexpectedResult;
+    try sess.send("\x1b[F\r- first\rsecond");
+    try gridWaitFor(&sess, &grid, "• second", 5000);
+    try sess.send("\x1b[200~\n1. 检查\x1b[201~\rcheck | logs");
+    try gridWaitFor(&sess, &grid, "2. check | logs", 5000);
+    const preview = aiFindCell(&grid, "2. check | logs") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(preview.row < panel.row);
+    try std.testing.expect(grid.contains("• first"));
+    try std.testing.expect(grid.contains("1. 检查"));
+    const border = aiFindCell(&grid, "┐") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("│", frame.cellText(&grid, preview.row, border.col));
+    const next_body = aiFindCell(&grid, "Follow up") orelse return error.TestUnexpectedResult;
+    const header_break = aiFindCell(&grid, "├") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(preview.row + 2, next_body.row);
+    try expectMarkdownRowDivider(&grid, header_break.row, next_body.row - 1, header_break.col);
+    const before_save = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+    defer a.free(before_save);
+    try std.testing.expectEqualStrings(source, before_save);
+
+    try sess.send("\x13");
+    try gridWaitGone(&sess, &grid, "Edit cell", 5000);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try std.testing.expect(grid.contains("2. check | logs"));
+    try sess.send("u");
+    try gridWaitGone(&sess, &grid, "2. check | logs", 5000);
+    try std.testing.expect(!grid.contains("• first"));
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "2. check | logs", 5000);
+
+    try sess.send("i");
+    try gridWaitFor(&sess, &grid, "Edit cell", 5000);
+    const reopened = aiFindCell(&grid, "Edit cell") orelse return error.TestUnexpectedResult;
+    try gridWaitRowContains(&sess, &grid, reopened.row + 5, "2. check | logs", 5000);
+    try sess.send("cancelled\x03");
+    try gridWaitGone(&sess, &grid, "Edit cell", 5000);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try gridWaitGone(&sess, &grid, "cancelled", 5000);
+
+    // Vim's f| still goes to a real source delimiter, even though the
+    // rendered border is │. Insert on a delimiter uses source editing.
+    try sess.send("0f|i");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 5000);
+    try gridWaitFor(&sess, &grid, "draft<br>- first", 5000);
+    try std.testing.expect(!grid.contains("Edit cell"));
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+    defer a.free(saved);
+    const expected = try std.mem.replaceOwned(u8, a, source, "draft", "draft<br>- first<br>- second<br>1. 检查<br>2. check \\| logs");
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, saved);
+}
+
+test "markdown: editing a neighboring word preserves literal entities inside cell code" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const source = "| Example | Kind |\n| --- | --- |\n| Zed: \x60&#124;\x60 | syntax |\n";
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 24, 80, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "&#124;", 5000);
+    try sess.send("2jfZi");
+    try gridWaitFor(&sess, &grid, "Edit cell", 5000);
+    try sess.send("X");
+    try gridWaitFor(&sess, &grid, "XZed", 5000);
+    try sess.send("\x13");
+    try gridWaitGone(&sess, &grid, "Edit cell", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+    defer a.free(saved);
+    const expected = try std.mem.replaceOwned(u8, a, source, "Zed", "XZed");
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, saved);
+}
+
+test "markdown: cell Normal keeps Vim motions and text objects inside the draft" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const source = "| Example | Kind |\n| --- | --- |\n| (old) left \\| right | safe |\n";
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".md", source);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{}, 24, 80, "/tmp");
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "(old) left | right", 5000);
+
+    try sess.send("2jf(i");
+    try gridWaitFor(&sess, &grid, "Edit cell · INSERT", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "Edit cell · NORMAL", 5000);
+    try sess.send("f|ra0foci(new");
+    try gridWaitFor(&sess, &grid, "Edit cell · INSERT", 5000);
+    try gridWaitFor(&sess, &grid, "(new) left a right", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "Edit cell · NORMAL", 5000);
+    try sess.send(":wq");
+    try sess.send("\x13");
+    try gridWaitGone(&sess, &grid, "Edit cell", 5000);
+    try std.testing.expect(grid.contains("safe"));
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "(old) left | right", 5000);
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "(new) left a right", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("| Example | Kind |\n| --- | --- |\n| (new) left a right | safe |\n", saved);
+}
+
+test "markdown: Mermaid renders asynchronously and refreshes after an edit" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128:0]u8 = undefined;
+    const root = try aiMockDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const fixture =
+        \\#!/usr/bin/env python3
+        \\import os, pathlib, struct, sys, time, zlib
+        \\args = sys.argv
+        \\source = pathlib.Path(args[args.index("-i") + 1]).read_text()
+        \\output = pathlib.Path(args[args.index("-o") + 1])
+        \\gate = pathlib.Path(os.environ["OZ_MERMAID_TEST_DIR"])
+        \\width = 1 if "A --> B" in source else 2
+        \\(gate / f"source-{width}").write_text(source)
+        \\while not (gate / "release").exists():
+        \\    time.sleep(0.01)
+        \\def chunk(tag, data):
+        \\    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+        \\output.write_bytes(b"\x89PNG\r\n\x1a\n" +
+        \\    chunk(b"IHDR", struct.pack(">IIBBBBB", width, 1, 8, 2, 0, 0, 0)) +
+        \\    chunk(b"IDAT", zlib.compress(bytes(1 + width * 3))) + chunk(b"IEND", b""))
+        \\
+    ;
+    try aiWriteFile(io, root, "mmdc", fixture);
+    const tool = try std.fmt.allocPrint(a, "{s}/mmdc", .{root});
+    defer a.free(tool);
+    {
+        const file = try std.Io.Dir.openFileAbsolute(io, tool, .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o755));
+    }
+    const path_env = try std.fmt.allocPrint(a, "PATH={s}:/usr/bin:/bin:/usr/local/bin", .{root});
+    defer a.free(path_env);
+    const gate_env = try std.fmt.allocPrint(a, "OZ_MERMAID_TEST_DIR={s}", .{root});
+    defer a.free(gate_env);
+
+    var name: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name, ".md", "# Guide\n\n\x60\x60\x60mermaid\nflowchart LR\n  A --> B\n\x60\x60\x60\n\nAfter diagram.\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{ path_env, gate_env }, 24, 80);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "After diagram.", 5000);
+    try std.testing.expect(try sess.waitFor("\x1b_Gi=1,s=1,v=1,a=q", 5000));
+    try sess.send("\x1b_Gi=1;OK\x1b\\");
+    try std.testing.expect(try erWaitBarrier(io, root, "source-1", 5000));
+
+    // Move to the Mermaid body while the child is blocked. The preview
+    // must arrive without another key after the child is released.
+    try sess.send("4jfB");
+    try gridWaitPosition(&sess, &grid, 5, 8, 5000);
+    try aiWriteFile(io, root, "release", "");
+    try std.testing.expect(try sess.waitFor("\x1b_Gf=100,s=1,v=1", 5000));
+    try std.testing.expect(try sess.waitFor("\x1b_Ga=p,i=", 5000));
+
+    try sess.send("rC");
+    try std.testing.expect(try erWaitBarrier(io, root, "source-2", 5000));
+    try std.testing.expect(try sess.waitFor("\x1b_Gf=100,s=2,v=1", 5000));
+    const updated = try aiReadFile(io, a, root, "source-2");
+    defer a.free(updated);
+    try std.testing.expectEqualStrings("flowchart LR\n  A --> C", updated);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
 }
 
 test "markdown: local PNG uses Kitty graphics placement" {
@@ -5111,7 +5914,7 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
     //    guide highlighted (the fn scope's line) while the column-4 guide
     //    stays gray (not the scope's column); h's body (row 8) stays gray.
     waited = 0;
-    while (grid.guideFgAt(4, 0) != indent0) {
+    while (grid.guideFgAt(3, 0) != indent0) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n > 0) {
             sess.used += n;
@@ -5121,13 +5924,13 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
             if (waited >= 4000) break;
         }
     }
-    if (grid.guideFgAt(4, 0) != indent0) {
-        std.debug.print("fn scope guide never reached indent0: row3 col0={?}\n", .{grid.guideFgAt(4, 0)});
+    if (grid.guideFgAt(3, 0) != indent0) {
+        std.debug.print("fn scope guide never reached indent0: row3 col0={?}\n", .{grid.guideFgAt(3, 0)});
         grid.dump();
     }
-    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(4, 0));
-    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(4, 1));
-    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(9, 0));
+    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(3, 0));
+    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(3, 1));
+    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(8, 0));
 
     // 3. enter the nested if-block ("2j" → line 3, "        y();"). The if
     //    body becomes the scope (lines 2-4, indent_col=4): after the spread,
@@ -5136,7 +5939,7 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
     //    nearest scope stays lit.
     try sess.send("2j");
     waited = 0;
-    while (!grid.rowHasBg(4, cursorline_bg)) {
+    while (!grid.rowHasBg(3, cursorline_bg)) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5147,7 +5950,7 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     waited = 0;
-    while (grid.guideFgAt(4, 1) != indent1) {
+    while (grid.guideFgAt(3, 1) != indent1) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n > 0) {
             sess.used += n;
@@ -5157,19 +5960,19 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
             if (waited >= 4000) break;
         }
     }
-    if (grid.guideFgAt(4, 1) != indent1 or grid.guideFgAt(4, 0) != guide_gray) {
-        std.debug.print("nested scope: row3 col0={?} col1={?}\n", .{ grid.guideFgAt(4, 0), grid.guideFgAt(4, 1) });
+    if (grid.guideFgAt(3, 1) != indent1 or grid.guideFgAt(3, 0) != guide_gray) {
+        std.debug.print("nested scope: row3 col0={?} col1={?}\n", .{ grid.guideFgAt(3, 0), grid.guideFgAt(3, 1) });
         grid.dump();
     }
-    try std.testing.expectEqual(@as(?u32, indent1), grid.guideFgAt(4, 1));
-    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(4, 0));
+    try std.testing.expectEqual(@as(?u32, indent1), grid.guideFgAt(3, 1));
+    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(3, 0));
 
     // 4. leave the nested block ("2j" → line 5, "    g();" — fn body, no
     //    enclosing if): the fn body block is the scope again; row 3's
     //    column-0 guide relights and column-4 stays gray.
     try sess.send("2j");
     waited = 0;
-    while (!grid.rowHasBg(6, cursorline_bg)) {
+    while (!grid.rowHasBg(5, cursorline_bg)) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5180,7 +5983,7 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     waited = 0;
-    while (grid.guideFgAt(4, 0) != indent0) {
+    while (grid.guideFgAt(3, 0) != indent0) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n > 0) {
             sess.used += n;
@@ -5190,16 +5993,16 @@ test "visual: rainbow brackets, indent guides and scope highlight" {
             if (waited >= 4000) break;
         }
     }
-    if (grid.guideFgAt(4, 0) != indent0) {
-        std.debug.print("after leaving nested: row3 col0={?}\n", .{grid.guideFgAt(4, 0)});
+    if (grid.guideFgAt(3, 0) != indent0) {
+        std.debug.print("after leaving nested: row3 col0={?}\n", .{grid.guideFgAt(3, 0)});
         grid.dump();
     }
-    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(4, 0));
-    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(4, 1));
+    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(3, 0));
+    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(3, 1));
 
-    // (The scope first line's underline — snacks.indent.scope underline — is
-    // SGR underline, which the e2e grid does not parse, so it is not
-    // asserted here.)
+    // (The scope header's horizontal rule is asserted by the scope-emphasis
+    // regressions below: only the active window's source cells take SGR 4:1,
+    // with diagnostics overriding it.)
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) std.debug.print("oz exited with code {d}\n", .{exit_code});
@@ -5243,7 +6046,7 @@ test "indent: scope vertical skips its first line and runs through blank rows" {
     try sess.send("j");
     waited = 0;
     const indent0 = packRgb(0xE0, 0x6C, 0x75); // rainbow[0] — scope guide at col 0
-    while (grid.guideFgAt(4, 0) != indent0) {
+    while (grid.guideFgAt(3, 0) != indent0) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5253,16 +6056,16 @@ test "indent: scope vertical skips its first line and runs through blank rows" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (grid.guideFgAt(4, 0) != indent0) {
-        std.debug.print("blank-row scope guide missing: row3 col0={?}\n", .{grid.guideFgAt(4, 0)});
+    if (grid.guideFgAt(3, 0) != indent0) {
+        std.debug.print("blank-row scope guide missing: row3 col0={?}\n", .{grid.guideFgAt(3, 0)});
         grid.dump();
     }
     // the blank line (row 3) carries the scope vertical…
-    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(4, 0));
+    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(3, 0));
     // …but the scope's FIRST line (the fn header, row 1) and the closing
     // brace (row 5) do NOT — the vertical starts below the first line.
-    try std.testing.expectEqual(@as(?u32, null), grid.guideFgAt(2, 0));
-    try std.testing.expectEqual(@as(?u32, null), grid.guideFgAt(6, 0));
+    try std.testing.expectEqual(@as(?u32, null), grid.guideFgAt(1, 0));
+    try std.testing.expectEqual(@as(?u32, null), grid.guideFgAt(5, 0));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) std.debug.print("oz exited with code {d}\n", .{exit_code});
@@ -5312,7 +6115,7 @@ test "indent: blank rows carry gray context guides plus the scope column" {
     waited = 0;
     const indent0 = packRgb(0xE0, 0x6C, 0x75); // rainbow[0] — scope guide
     const guide_gray = packRgb(0x72, 0x71, 0x69);
-    while (grid.guideFgAt(3, 0) != indent0) {
+    while (grid.guideFgAt(2, 0) != indent0) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5322,12 +6125,12 @@ test "indent: blank rows carry gray context guides plus the scope column" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (grid.guideFgAt(3, 0) != indent0) {
-        std.debug.print("blank scope guide missing: row3 col0={?} col1={?}\n", .{ grid.guideFgAt(3, 0), grid.guideFgAt(3, 1) });
+    if (grid.guideFgAt(2, 0) != indent0) {
+        std.debug.print("blank scope guide missing: row3 col0={?} col1={?}\n", .{ grid.guideFgAt(2, 0), grid.guideFgAt(2, 1) });
         grid.dump();
     }
-    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(3, 0));
-    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(3, 1));
+    try std.testing.expectEqual(@as(?u32, indent0), grid.guideFgAt(2, 0));
+    try std.testing.expectEqual(@as(?u32, guide_gray), grid.guideFgAt(2, 1));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) std.debug.print("oz exited with code {d}\n", .{exit_code});
@@ -5524,9 +6327,8 @@ test "visual block: rectangle semantics — highlight and d delete per column" {
 
     const sel_bg = packRgb(45, 79, 103);
     // cursor → col 1, Ctrl+v (anchor col 1), j j → cursor line 2 col 1.
-    // Screen layout: row 0 = tab bar, content col 0 = gutter (2 wide for a
-    // 3-line file), so file line n sits on screen row n+1 and its byte col 1
-    // is screen col 3.
+    // Source origin moves with number/sign padding; selection stays on bytes.
+    const block_col = aiFindCellFrom(&grid, "aaa", 0).?.col + 1;
     try sess.send("l\x16jj");
     waited = 0;
     var block_hl = false;
@@ -5539,9 +6341,9 @@ test "visual block: rectangle semantics — highlight and d delete per column" {
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        if (grid.bg_buf[2 * grid.cols + 3] == sel_bg and
-            grid.bg_buf[3 * grid.cols + 3] == sel_bg and
-            grid.bg_buf[4 * grid.cols + 3] == sel_bg)
+        if (grid.bg_buf[1 * grid.cols + block_col] == sel_bg and
+            grid.bg_buf[2 * grid.cols + block_col] == sel_bg and
+            grid.bg_buf[3 * grid.cols + block_col] == sel_bg)
         {
             block_hl = true;
         }
@@ -5551,17 +6353,16 @@ test "visual block: rectangle semantics — highlight and d delete per column" {
         grid.dump();
     }
     try std.testing.expect(block_hl);
-    // the rectangle must NOT light column 0 or 2 on any row (the byte-range
-    // path lit col 2 on row 0 and col 0..3 on row 1)
-    try std.testing.expect(grid.bg_buf[2 * grid.cols + 2] != sel_bg);
-    try std.testing.expect(grid.bg_buf[2 * grid.cols + 4] != sel_bg);
-    try std.testing.expect(grid.bg_buf[3 * grid.cols + 2] != sel_bg);
-    try std.testing.expect(grid.bg_buf[4 * grid.cols + 2] != sel_bg);
+    // Neighboring source cells stay outside the selected byte column.
+    try std.testing.expect(grid.bg_buf[1 * grid.cols + block_col - 1] != sel_bg);
+    try std.testing.expect(grid.bg_buf[1 * grid.cols + block_col + 1] != sel_bg);
+    try std.testing.expect(grid.bg_buf[2 * grid.cols + block_col - 1] != sel_bg);
+    try std.testing.expect(grid.bg_buf[3 * grid.cols + block_col - 1] != sel_bg);
 
     // d deletes exactly one column from every covered row: aa / bbb / c
     try sess.send("d");
     waited = 0;
-    while (!rowContains(&grid, 2, "aa") or rowContains(&grid, 2, "aaa")) {
+    while (!rowContains(&grid, 1, "aa") or rowContains(&grid, 1, "aaa")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5571,14 +6372,14 @@ test "visual block: rectangle semantics — highlight and d delete per column" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!rowContains(&grid, 2, "aa") or rowContains(&grid, 2, "aaa")) {
+    if (!rowContains(&grid, 1, "aa") or rowContains(&grid, 1, "aaa")) {
         std.debug.print("after block d:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "aa"));
-    try std.testing.expect(!rowContains(&grid, 2, "aaa"));
-    try std.testing.expect(rowContains(&grid, 3, "bbb"));
-    try std.testing.expect(rowContains(&grid, 4, "c"));
+    try std.testing.expect(rowContains(&grid, 1, "aa"));
+    try std.testing.expect(!rowContains(&grid, 1, "aaa"));
+    try std.testing.expect(rowContains(&grid, 2, "bbb"));
+    try std.testing.expect(rowContains(&grid, 3, "c"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
     if (exit_code != 0) std.debug.print("oz exited with code {d}\n", .{exit_code});
@@ -5633,7 +6434,7 @@ test "visual block: c deletes the rectangle and types at the top-left cursor" {
     // bXbb (row "bbbb" minus col 1, 'X' at col 1) / cX.
     try sess.send("l\x16jjcX");
     waited = 0;
-    while (!rowContains(&grid, 2, "aXa")) {
+    while (!rowContains(&grid, 1, "aXa")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -5643,13 +6444,13 @@ test "visual block: c deletes the rectangle and types at the top-left cursor" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!rowContains(&grid, 2, "aXa")) {
+    if (!rowContains(&grid, 1, "aXa")) {
         std.debug.print("after block c:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "aXa"));
-    try std.testing.expect(rowContains(&grid, 3, "bXbb"));
-    try std.testing.expect(rowContains(&grid, 4, "cX"));
+    try std.testing.expect(rowContains(&grid, 1, "aXa"));
+    try std.testing.expect(rowContains(&grid, 2, "bXbb"));
+    try std.testing.expect(rowContains(&grid, 3, "cX"));
     try std.testing.expect(grid.contains("INSERT"));
 
     // Esc exits insert (sent alone — Esc followed by ':' would merge into
@@ -5740,7 +6541,9 @@ test "visual block: multi-cursor backspace, ctrl-w and jk stay in sync" {
 
     // --- backspace: I + "ab" then BS (0x7f) deletes the just-typed 'b' at
     // --- every cursor → aaaa / abbb / accc, then Esc.
-    try sess.send("\x16jjIab\x7f");
+    // jk now correctly leaves Normal on the inserted X, so explicitly
+    // move to the original first character before starting the next block.
+    try sess.send("0l\x16jjIab\x7f");
     waited = 0;
     while (!grid.contains("aaaa") or grid.contains("aabaa")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
@@ -6034,7 +6837,7 @@ test "file tree: sidebar scrolls as the selection moves past the window" {
     // 22 × j — the selection reaches the window bottom; the scroll window
     // follows so the selected entry stays visible and the first entry
     // ("docs") scrolls off.
-    try sess.send("jjjjjjjjjjjjjjjjjjjjjj");
+    try sess.send("jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj");
     waited = 0;
     var scrolled = false;
     while (!scrolled) {
@@ -6048,7 +6851,7 @@ test "file tree: sidebar scrolls as the selection moves past the window" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
         var sr: usize = navBodyRow();
         var has_sel = false;
-        while (sr < 30 - 2) : (sr += 1) {
+        while (sr < grid.rows - 1) : (sr += 1) {
             if (grid.rowHasBg(sr, packRgb(45, 79, 103))) has_sel = true;
         }
         if (std.mem.indexOf(u8, grid.rowText(navBodyRow()), "docs") == null and has_sel) scrolled = true;
@@ -6638,7 +7441,7 @@ test "insert Enter: splits the line at the cursor" {
     // the wait can't be satisfied by a stale pre-edit frame.
     try sess.send("2li\r\x1b");
     waited = 0;
-    while (std.mem.indexOf(u8, grid.rowText(3), "abc") == null) {
+    while (std.mem.indexOf(u8, grid.rowText(2), "abc") == null) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -6648,12 +7451,12 @@ test "insert Enter: splits the line at the cursor" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (std.mem.indexOf(u8, grid.rowText(3), "abc") == null) {
+    if (std.mem.indexOf(u8, grid.rowText(2), "abc") == null) {
         std.debug.print("after Enter split:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(2), "xx") != null);
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(3), "abc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(1), "xx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(2), "abc") != null);
 
     // wait for Esc to land before :wq (else "\x1b" + ":" merge into alt-':')
     waited = 0;
@@ -6820,7 +7623,7 @@ test "insert Ctrl-k: kills to end of line, then joins the next line" {
     // next + trailing empty). Esc exits insert.
     try sess.send("\x0b\x1b");
     waited = 0;
-    while (std.mem.indexOf(u8, grid.rowText(2), "next") == null) {
+    while (std.mem.indexOf(u8, grid.rowText(1), "next") == null) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -6830,11 +7633,11 @@ test "insert Ctrl-k: kills to end of line, then joins the next line" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (std.mem.indexOf(u8, grid.rowText(2), "next") == null) {
+    if (std.mem.indexOf(u8, grid.rowText(1), "next") == null) {
         std.debug.print("after second Ctrl-k:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(2), "next") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(1), "next") != null);
     try std.testing.expect(!grid.contains("hello"));
     try std.testing.expect(grid.contains("line 1/2"));
 
@@ -7161,8 +7964,8 @@ test "visual line V selects whole lines from mid-line" {
     // selection
     // (whole-line selection starts at column 0), and the gutter column (0..4)
     // is not — assert the content column has the bg
-    if (!grid.rowHasBg(2, sel_bg) or !grid.rowHasBg(3, sel_bg)) {
-        std.debug.print("\nV select rows 1..2 bg: r1={} r2={}\n", .{ grid.rowHasBg(2, sel_bg), grid.rowHasBg(3, sel_bg) });
+    if (!grid.rowHasBg(1, sel_bg) or !grid.rowHasBg(2, sel_bg)) {
+        std.debug.print("\nV select rows 1..2 bg: r1={} r2={}\n", .{ grid.rowHasBg(1, sel_bg), grid.rowHasBg(2, sel_bg) });
         var rr: usize = 1;
         while (rr <= 2) : (rr += 1) {
             std.debug.print("row{d} cols:", .{rr});
@@ -7174,13 +7977,13 @@ test "visual line V selects whole lines from mid-line" {
         }
         grid.dump();
     }
+    try std.testing.expect(grid.rowHasBg(1, sel_bg));
     try std.testing.expect(grid.rowHasBg(2, sel_bg));
-    try std.testing.expect(grid.rowHasBg(3, sel_bg));
 
     // Esc clears it
     try sess.send("\x1b");
     waited = 0;
-    while (grid.rowHasBg(2, sel_bg)) {
+    while (grid.rowHasBg(1, sel_bg)) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7190,7 +7993,7 @@ test "visual line V selects whole lines from mid-line" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(!grid.rowHasBg(2, sel_bg));
+    try std.testing.expect(!grid.rowHasBg(1, sel_bg));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) {
@@ -7242,7 +8045,7 @@ test "visual line: V + d/c deletes ALL selected lines (incl. the last one)" {
     // j to line 2, l to mid-line, V, jj (cursor on line 4 = last), d
     try sess.send("jlVjjd");
     waited = 0;
-    while (!(!rowContains(&grid, 3, "bbb") and !rowContains(&grid, 4, "ccc") and !rowContains(&grid, 5, "ddd"))) {
+    while (!(!rowContains(&grid, 2, "bbb") and !rowContains(&grid, 3, "ccc") and !rowContains(&grid, 4, "ddd"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7253,10 +8056,10 @@ test "visual line: V + d/c deletes ALL selected lines (incl. the last one)" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     // only "aaa" remains on row 1; rows 2..4 are empty
-    try std.testing.expect(rowContains(&grid, 2, "aaa"));
-    try std.testing.expect(!rowContains(&grid, 3, "bbb"));
-    try std.testing.expect(!rowContains(&grid, 4, "ccc"));
-    try std.testing.expect(!rowContains(&grid, 5, "ddd"));
+    try std.testing.expect(rowContains(&grid, 1, "aaa"));
+    try std.testing.expect(!rowContains(&grid, 2, "bbb"));
+    try std.testing.expect(!rowContains(&grid, 3, "ccc"));
+    try std.testing.expect(!rowContains(&grid, 4, "ddd"));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) {
@@ -7329,9 +8132,9 @@ test "visual line: V + c consumes ALL selected lines (incl. the last one)" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(rowContains(&grid, 2, "aaa"));
-    try std.testing.expect(!rowContains(&grid, 3, "bbb"));
-    try std.testing.expect(!rowContains(&grid, 4, "ccc"));
+    try std.testing.expect(rowContains(&grid, 1, "aaa"));
+    try std.testing.expect(!rowContains(&grid, 2, "bbb"));
+    try std.testing.expect(!rowContains(&grid, 3, "ccc"));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) {
@@ -7378,7 +8181,7 @@ test "e2e: Ctrl+a / Ctrl+x increment and decrement the number at the cursor" {
     // cursor starts at column 0, on the '5'; Ctrl+a (0x01) → "6"
     try sess.send("\x01");
     waited = 0;
-    while (!(rowContains(&grid, 2, "6") and !rowContains(&grid, 2, "5"))) {
+    while (!(rowContains(&grid, 1, "6") and !rowContains(&grid, 1, "5"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7388,17 +8191,17 @@ test "e2e: Ctrl+a / Ctrl+x increment and decrement the number at the cursor" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!(rowContains(&grid, 2, "6") and !rowContains(&grid, 2, "5"))) {
+    if (!(rowContains(&grid, 1, "6") and !rowContains(&grid, 1, "5"))) {
         std.debug.print("after Ctrl+a:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "6"));
-    try std.testing.expect(!rowContains(&grid, 2, "5"));
+    try std.testing.expect(rowContains(&grid, 1, "6"));
+    try std.testing.expect(!rowContains(&grid, 1, "5"));
 
     // back to column 0, Ctrl+x (0x18) → "5" again
     try sess.send("0\x18");
     waited = 0;
-    while (!(rowContains(&grid, 2, "5") and !rowContains(&grid, 2, "6"))) {
+    while (!(rowContains(&grid, 1, "5") and !rowContains(&grid, 1, "6"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7408,12 +8211,12 @@ test "e2e: Ctrl+a / Ctrl+x increment and decrement the number at the cursor" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!(rowContains(&grid, 2, "5") and !rowContains(&grid, 2, "6"))) {
+    if (!(rowContains(&grid, 1, "5") and !rowContains(&grid, 1, "6"))) {
         std.debug.print("after Ctrl+x:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "5"));
-    try std.testing.expect(!rowContains(&grid, 2, "6"));
+    try std.testing.expect(rowContains(&grid, 1, "5"));
+    try std.testing.expect(!rowContains(&grid, 1, "6"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
@@ -7465,7 +8268,7 @@ test "e2e: visual g Ctrl+a increments each line's first number by line offset" {
     // rows 1..3 hold the three lines.
     try sess.send("Vjjg\x01");
     waited = 0;
-    while (!(rowContains(&grid, 2, "11") and rowContains(&grid, 3, "12") and rowContains(&grid, 4, "13"))) {
+    while (!(rowContains(&grid, 1, "11") and rowContains(&grid, 2, "12") and rowContains(&grid, 3, "13"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7475,13 +8278,13 @@ test "e2e: visual g Ctrl+a increments each line's first number by line offset" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!(rowContains(&grid, 2, "11") and rowContains(&grid, 3, "12") and rowContains(&grid, 4, "13"))) {
+    if (!(rowContains(&grid, 1, "11") and rowContains(&grid, 2, "12") and rowContains(&grid, 3, "13"))) {
         std.debug.print("after g Ctrl+a:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "11"));
-    try std.testing.expect(rowContains(&grid, 3, "12"));
-    try std.testing.expect(rowContains(&grid, 4, "13"));
+    try std.testing.expect(rowContains(&grid, 1, "11"));
+    try std.testing.expect(rowContains(&grid, 2, "12"));
+    try std.testing.expect(rowContains(&grid, 3, "13"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
@@ -7538,7 +8341,7 @@ test "e2e: visual block g Ctrl+a respects the block columns (vim column incremen
     // numbers inside the block only.
     try sess.send("ll\x16jjg\x01");
     waited = 0;
-    while (!(rowContains(&grid, 2, "0 10") and rowContains(&grid, 3, "1 11") and rowContains(&grid, 4, "2 12"))) {
+    while (!(rowContains(&grid, 1, "0 10") and rowContains(&grid, 2, "1 11") and rowContains(&grid, 3, "2 12"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7548,13 +8351,13 @@ test "e2e: visual block g Ctrl+a respects the block columns (vim column incremen
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!(rowContains(&grid, 2, "0 10") and rowContains(&grid, 3, "1 11") and rowContains(&grid, 4, "2 12"))) {
+    if (!(rowContains(&grid, 1, "0 10") and rowContains(&grid, 2, "1 11") and rowContains(&grid, 3, "2 12"))) {
         std.debug.print("after block g Ctrl+a:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "0 10"));
-    try std.testing.expect(rowContains(&grid, 3, "1 11"));
-    try std.testing.expect(rowContains(&grid, 4, "2 12"));
+    try std.testing.expect(rowContains(&grid, 1, "0 10"));
+    try std.testing.expect(rowContains(&grid, 2, "1 11"));
+    try std.testing.expect(rowContains(&grid, 3, "2 12"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
@@ -7605,8 +8408,8 @@ test "e2e: visual block g Ctrl+a on 0..4 gives vim's 1,3,5,7,9 (line offset)" {
     // 1,3,5,7,9. (To build 1,2,3,4,5 from scratch, block-select 0,0,0,0,0.)
     try sess.send("\x16jjjjg\x01");
     waited = 0;
-    while (!(rowContains(&grid, 2, "1") and rowContains(&grid, 3, "3") and
-        rowContains(&grid, 4, "5") and rowContains(&grid, 5, "7") and rowContains(&grid, 6, "9")))
+    while (!(rowContains(&grid, 1, "1") and rowContains(&grid, 2, "3") and
+        rowContains(&grid, 3, "5") and rowContains(&grid, 4, "7") and rowContains(&grid, 5, "9")))
     {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
@@ -7617,17 +8420,17 @@ test "e2e: visual block g Ctrl+a on 0..4 gives vim's 1,3,5,7,9 (line offset)" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!(rowContains(&grid, 2, "1") and rowContains(&grid, 3, "3") and
-        rowContains(&grid, 4, "5") and rowContains(&grid, 5, "7") and rowContains(&grid, 6, "9")))
+    if (!(rowContains(&grid, 1, "1") and rowContains(&grid, 2, "3") and
+        rowContains(&grid, 3, "5") and rowContains(&grid, 4, "7") and rowContains(&grid, 5, "9")))
     {
         std.debug.print("after block g Ctrl+a on 0..4:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "1"));
-    try std.testing.expect(rowContains(&grid, 3, "3"));
-    try std.testing.expect(rowContains(&grid, 4, "5"));
-    try std.testing.expect(rowContains(&grid, 5, "7"));
-    try std.testing.expect(rowContains(&grid, 6, "9"));
+    try std.testing.expect(rowContains(&grid, 1, "1"));
+    try std.testing.expect(rowContains(&grid, 2, "3"));
+    try std.testing.expect(rowContains(&grid, 3, "5"));
+    try std.testing.expect(rowContains(&grid, 4, "7"));
+    try std.testing.expect(rowContains(&grid, 5, "9"));
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     if (exit_code != 0) {
@@ -7858,7 +8661,7 @@ test "e2e: multi-cursor n extends the selection; c changes words synchronously" 
     // enters insert; "bar" applies at every cursor; Esc ends the session.
     try sess.send("\x0enncbar");
     waited = 0;
-    while (!rowContains(&grid, 2, "bar bar bar")) {
+    while (!rowContains(&grid, 1, "bar bar bar")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -7868,11 +8671,11 @@ test "e2e: multi-cursor n extends the selection; c changes words synchronously" 
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!rowContains(&grid, 2, "bar bar bar")) {
+    if (!rowContains(&grid, 1, "bar bar bar")) {
         std.debug.print("after mc change:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "bar bar bar"));
+    try std.testing.expect(rowContains(&grid, 1, "bar bar bar"));
     try std.testing.expect(grid.contains("INSERT"));
 
     // Esc alone (a burst starting with ESC would be parsed as Alt+key)
@@ -8028,7 +8831,7 @@ test "e2e: visual Ctrl+a increments every number in the selection" {
     // increments every number inside the selection: 1 2 3 → 2 3 4
     try sess.send("v$\x01");
     waited = 0;
-    while (!rowContains(&grid, 2, "2 3 4")) {
+    while (!rowContains(&grid, 1, "2 3 4")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -8038,11 +8841,11 @@ test "e2e: visual Ctrl+a increments every number in the selection" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    if (!rowContains(&grid, 2, "2 3 4")) {
+    if (!rowContains(&grid, 1, "2 3 4")) {
         std.debug.print("after visual Ctrl+a:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "2 3 4"));
+    try std.testing.expect(rowContains(&grid, 1, "2 3 4"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
@@ -8117,13 +8920,13 @@ test "gutter: relative line numbers never overlap content on deep files" {
     }
     try std.testing.expect(std.mem.eql(u8, grid.rowText(22)[0..6], "15000 "));
 
-    // every visible content row: the first content cell is at the dynamic
-    // gutter width (column 6, preceded by the trailing space) — line
-    // numbers never run into the text
+    const source_col = aiCellIndexOf(&grid, 22, "x").?;
+    try std.testing.expectEqual(@as(usize, 8), source_col); // 5 digits + gap/sign/gap
+    // Every visible row shares this source origin and keeps its padding.
     var r: usize = 2;
     while (r < 23) : (r += 1) {
-        try std.testing.expect(grid.buf[(r * 80 + 6) * 4] == 'x');
-        try std.testing.expect(grid.buf[(r * 80 + 5) * 4] == ' ');
+        try std.testing.expectEqualStrings("x", frame.cellText(&grid, r, source_col));
+        for (1..4) |gap| try std.testing.expectEqualStrings(" ", frame.cellText(&grid, r, source_col - gap));
     }
 
     const exit_code = try sess.commandAndWaitExit(":q!\r");
@@ -8163,12 +8966,11 @@ test "filetree: zig -> md -> zig buffer switch keeps keyword highlighting" {
     // build.zig is highlighted (gold keyword) before any switch
     try std.testing.expect(grid.containsFg("const", packRgb(149, 127, 184)));
 
-    // <leader>e: the tree's first level is dirs-first (docs/ src/ test/),
-    // so row 2 (row 0 = tab bar, row 1 = sidebar title/border) is a
-    // directory, not the alphabetical first file.
+    // <leader>e opens the tree; file selection must not depend on the
+    // number of directories or files preceding the target.
     try sess.send(" e");
     waited = 0;
-    while (std.mem.indexOf(u8, grid.rowText(navBodyRow()), "docs") == null) {
+    while (!grid.contains("Files")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -8178,14 +8980,12 @@ test "filetree: zig -> md -> zig buffer switch keeps keyword highlighting" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(std.mem.indexOf(u8, grid.rowText(navBodyRow()), "docs") != null);
+    try std.testing.expect(grid.contains("Files"));
 
-    // j × 7 → README.md. Current first level (dirs first, then uppercase
-    // names before lowercase in byte order): docs, patches, src, test,
-    // tools, DESIGN.md, LICENSE, README.md. Enter opens it. The tree STAYS
-    // open (only <space>e / Esc close it) — the buffer tab shows README.md
-    // (row 0, now NOT covered by the sidebar).
-    try sess.send("jjjjjjj\r");
+    // New top-level entries (for example CHANGELOG.md) must not change
+    // the target. Enter is still the action that actually opens the file.
+    try selectTreeEntryByName(&sess, &grid, "README.md");
+    try sess.send("\r");
     waited = 0;
     while (std.mem.indexOf(u8, grid.rowText(1), "README.md") == null and
         std.mem.indexOf(u8, grid.rowText(navBodyRow()), "README.md") == null)
@@ -8202,95 +9002,17 @@ test "filetree: zig -> md -> zig buffer switch keeps keyword highlighting" {
     try std.testing.expect(std.mem.indexOf(u8, grid.rowText(0), "README.md") != null);
     try std.testing.expect(navCompactRailVisible(&grid)); // the rail did not close
 
-    // The tree is still open with focus on the buffer (Enter moves focus).
-    // Ctrl-w h → sidebar focus (the tree is the leftmost pane; h moves left
-    // from the buffer into it); the selection is still on README.md's row.
-    // kkkkk → src, l expands it, j → buffer, l expands it, jj → ops.zig,
-    // then Enter opens it (zig → md → zig, the chain that rebuilds the
-    // highlighter via ensureSyntax).
+    // Return keyboard focus to the tree, then identify each real child
+    // by its selected cell. Added directories cannot shift these targets.
     try sess.send("\x17h");
-    waited = 0;
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
-        if (n == 0) {
-            waited += 200;
-            if (waited >= 2000) break;
-            continue;
-        }
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-        break;
-    }
-    try sess.send("kkkkk");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
+    try gridSettle(&sess, &grid, 50, 3000);
+    try selectTreeEntryByName(&sess, &grid, "src");
     try sess.send("l");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
-    try sess.send("j");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
-    // src's first child is now ai; step over it and app to buffer
-    try sess.send("j");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
-    try sess.send("j");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
+    try gridSettle(&sess, &grid, 50, 3000);
+    try selectTreeEntryByName(&sess, &grid, "buffer");
     try sess.send("l");
-    while (true) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-        if (n == 0) break;
-        sess.used += n;
-        grid.feed(sess.out[sess.used - n .. sess.used]);
-    }
-    const sel_bg = packRgb(45, 79, 103);
-    var ops_selected = false;
-    var tries: usize = 0;
-    while (!ops_selected and tries < 30) : (tries += 1) {
-        var rr: usize = 1;
-        while (rr < grid.rows) : (rr += 1) {
-            if (grid.rowHasBg(rr, sel_bg) and std.mem.indexOf(u8, grid.rowText(rr), "ops.zig") != null) {
-                ops_selected = true;
-                break;
-            }
-        }
-        if (ops_selected) break;
-        try sess.send("j");
-        // drain the render for this keypress so the grid is current before
-        // the next check (one j at a time so we never overshoot)
-        while (true) {
-            const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
-            if (n == 0) break;
-            sess.used += n;
-            grid.feed(sess.out[sess.used - n .. sess.used]);
-        }
-    }
-    if (!ops_selected) {
-        std.debug.print("ops.zig not selected in the file tree:\n", .{});
-        grid.dump();
-    }
-    try std.testing.expect(ops_selected);
+    try gridSettle(&sess, &grid, 50, 3000);
+    try selectTreeEntryByName(&sess, &grid, "ops.zig");
 
     try sess.send("\r");
     waited = 0;
@@ -8535,7 +9257,7 @@ test "e2e: dd deletes the whole line under the cursor" {
     // (the linewise sentinel path), so "ccc" moves up to row 2.
     try sess.send("jdd");
     waited = 0;
-    while (!rowContains(&grid, 3, "ccc") or grid.contains("bbb")) {
+    while (!rowContains(&grid, 2, "ccc") or grid.contains("bbb")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -8545,7 +9267,7 @@ test "e2e: dd deletes the whole line under the cursor" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(rowContains(&grid, 3, "ccc"));
+    try std.testing.expect(rowContains(&grid, 2, "ccc"));
     try std.testing.expect(!grid.contains("bbb"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
@@ -8596,7 +9318,7 @@ test "e2e: 2dd deletes two whole lines" {
     // 2dd from line 1 deletes lines 1-2; "ccc" becomes row 1.
     try sess.send("2dd");
     waited = 0;
-    while (!rowContains(&grid, 2, "ccc") or grid.contains("bbb")) {
+    while (!rowContains(&grid, 1, "ccc") or grid.contains("bbb")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -8606,7 +9328,7 @@ test "e2e: 2dd deletes two whole lines" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(rowContains(&grid, 2, "ccc"));
+    try std.testing.expect(rowContains(&grid, 1, "ccc"));
     try std.testing.expect(!grid.contains("bbb"));
 
     const exit_code = try sess.commandAndWaitExit(":wq\r");
@@ -8658,7 +9380,7 @@ test "e2e: cc replaces the whole line and enters insert" {
     // typing "X" replaces it (row 3 becomes "X"). jk exits.
     try sess.send("jjccXjk");
     waited = 0;
-    while (grid.contains("Xccc") or !rowContains(&grid, 4, "X")) {
+    while (grid.contains("Xccc") or !rowContains(&grid, 3, "X")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -8669,7 +9391,7 @@ test "e2e: cc replaces the whole line and enters insert" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     try std.testing.expect(!grid.contains("Xccc"));
-    try std.testing.expect(rowContains(&grid, 4, "X"));
+    try std.testing.expect(rowContains(&grid, 3, "X"));
     waited = 0;
     while (grid.contains("INSERT")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
@@ -8735,6 +9457,19 @@ test "e2e: yy/dd/p/P linewise register matches nvim (lines below/above, cursor o
         }
     };
 
+    const Check = struct {
+        fn row(g: *Grid, r: usize, source_col: usize, number: []const u8, source: []const u8) !void {
+            try std.testing.expectEqualStrings(number, frame.cellText(g, r, 0));
+            for (source, 0..) |byte, i| try std.testing.expectEqual(byte, g.cell(r, source_col + i)[0]);
+            // Preserve indentation and exact EOL, without making the
+            // editing oracle depend on the chrome's number/sign spacing.
+            for (source_col + source.len..g.cols) |col| {
+                const cell = frame.cellText(g, r, col);
+                try std.testing.expect(cell.len == 0 or std.mem.eql(u8, cell, " "));
+            }
+        }
+    };
+
     try std.testing.expect(try Wait.until(&sess, &grid, "NORMAL"));
 
     // yy p: the yanked line goes BELOW the cursor line as a whole line
@@ -8742,10 +9477,10 @@ test "e2e: yy/dd/p/P linewise register matches nvim (lines below/above, cursor o
     // Buffer: abc / abc / bbb / ccc / ddd; cursor lands on the pasted line.
     try sess.send("yyp");
     try std.testing.expect(try Wait.until(&sess, &grid, "line 2/6"));
-    // rowText keeps the bg-padded trailing spaces — trim before comparing
-    try std.testing.expectEqualStrings("1 abc", std.mem.trim(u8, grid.rowText(2), " "));
-    try std.testing.expectEqualStrings("2 abc", std.mem.trim(u8, grid.rowText(3), " "));
-    try std.testing.expectEqualStrings("1   bbb", std.mem.trim(u8, grid.rowText(4), " "));
+    const source_col = aiCellIndexOf(&grid, 1, "abc").?;
+    try Check.row(&grid, 1, source_col, "1", "abc");
+    try Check.row(&grid, 2, source_col, "2", "abc");
+    try Check.row(&grid, 3, source_col, "1", "  bbb");
 
     // one u undoes the whole paste (single undo group). The cursor stays at
     // the change site, so wait for the restored line count, then gg home
@@ -8758,8 +9493,8 @@ test "e2e: yy/dd/p/P linewise register matches nvim (lines below/above, cursor o
     // non-blank of the pasted line (col 2), like nvim
     try sess.send("jyyP");
     try std.testing.expect(try Wait.until(&sess, &grid, "line 2/6 col 2"));
-    try std.testing.expectEqualStrings("2   bbb", std.mem.trim(u8, grid.rowText(3), " "));
-    try std.testing.expectEqualStrings("1   bbb", std.mem.trim(u8, grid.rowText(4), " "));
+    try Check.row(&grid, 2, source_col, "2", "  bbb");
+    try Check.row(&grid, 3, source_col, "1", "  bbb");
 
     // u, then dd p: dd fills the register LINEWISE (vim unnamed register),
     // p puts the cut line below the next one — abc moves under bbb
@@ -8769,9 +9504,9 @@ test "e2e: yy/dd/p/P linewise register matches nvim (lines below/above, cursor o
     try std.testing.expect(try Wait.until(&sess, &grid, "line 1/5"));
     try sess.send("ddp");
     try std.testing.expect(try Wait.until(&sess, &grid, "line 2/5"));
-    try std.testing.expectEqualStrings("1   bbb", std.mem.trim(u8, grid.rowText(2), " "));
-    try std.testing.expectEqualStrings("2 abc", std.mem.trim(u8, grid.rowText(3), " "));
-    try std.testing.expectEqualStrings("1 ccc", std.mem.trim(u8, grid.rowText(4), " "));
+    try Check.row(&grid, 1, source_col, "1", "  bbb");
+    try Check.row(&grid, 2, source_col, "2", "abc");
+    try Check.row(&grid, 3, source_col, "1", "ccc");
 
     // save and verify the exact bytes
     const exit_code = try sess.commandAndWaitExit(":wq\r");
@@ -9210,7 +9945,7 @@ test "insert Ctrl+n: Ctrl+e hides the menu and stays in insert" {
 
     try sess.send("x");
     waited = 0;
-    while (rowContains(&grid, 4, "alx") == false) {
+    while (rowContains(&grid, 3, "alx") == false) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -9220,7 +9955,7 @@ test "insert Ctrl+n: Ctrl+e hides the menu and stays in insert" {
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(rowContains(&grid, 4, "alx"));
+    try std.testing.expect(rowContains(&grid, 3, "alx"));
 
     try sess.send("\x1b");
     waited = 0;
@@ -9399,7 +10134,7 @@ test "insert: typing 'j' at end of a line keeps the next line's first word color
     // are handled).
     try sess.send("jj"); // cursor → file line 2
     waited = 0;
-    while (!grid.rowHasBg(4, cursorline_bg)) {
+    while (!grid.rowHasBg(3, cursorline_bg)) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -9409,10 +10144,10 @@ test "insert: typing 'j' at end of a line keeps the next line's first word color
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(grid.rowHasBg(4, cursorline_bg));
+    try std.testing.expect(grid.rowHasBg(3, cursorline_bg));
     // the next line ("    const y = 2;") is on screen row 5; its "const"
     // must be gold before typing anything
-    const before = fgOfOnRow(&grid, 5, "const");
+    const before = fgOfOnRow(&grid, 4, "const");
     if (before != gold) {
         std.debug.print("before typing j: row4 'const' fg = 0x{x:0>6}\n", .{before orelse 0});
         grid.dump();
@@ -9423,7 +10158,7 @@ test "insert: typing 'j' at end of a line keeps the next line's first word color
     // ("const y") must keep its keyword color.
     try sess.send("Aj");
     waited = 0;
-    while (!rowContains(&grid, 4, "const x = 1;j")) {
+    while (!rowContains(&grid, 3, "const x = 1;j")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -9433,7 +10168,7 @@ test "insert: typing 'j' at end of a line keeps the next line's first word color
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
-    try std.testing.expect(rowContains(&grid, 4, "const x = 1;j"));
+    try std.testing.expect(rowContains(&grid, 3, "const x = 1;j"));
     const after = fgOfOnRow(&grid, 4, "const");
     if (after != gold) {
         std.debug.print("after typing j: row4 'const' fg = 0x{x:0>6}\n", .{after orelse 0});
@@ -9575,7 +10310,7 @@ test "windows: :vs splits side-by-side; Ctrl-w l/h switch; :q closes one; :qa qu
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
+        const row = grid.rowText(1);
         const first = std.mem.indexOf(u8, row, "line1");
         const second = if (first) |f| std.mem.indexOfPos(u8, row, f + 1, "line1") else null;
         both = first != null and second != null;
@@ -9587,7 +10322,7 @@ test "windows: :vs splits side-by-side; Ctrl-w l/h switch; :q closes one; :qa qu
     try std.testing.expect(both);
     // the vertical split is delimited by a "│" separator column between the
     // two panes (vim statusline style) — the panes no longer sit flush
-    try std.testing.expect(rowContains(&grid, 2, "│"));
+    try std.testing.expect(rowContains(&grid, 1, "│"));
 
     // the new (right) window has focus; Ctrl-w h → left window, j moves its
     // cursor independently (state bar shows line 2/7), Ctrl-w l back to the
@@ -9649,7 +10384,7 @@ test "windows: :vs splits side-by-side; Ctrl-w l/h switch; :q closes one; :qa qu
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
+        const row = grid.rowText(1);
         const first = std.mem.indexOf(u8, row, "line1");
         const second = if (first) |f| std.mem.indexOfPos(u8, row, f + 1, "line1") else null;
         single = first != null and second == null; // exactly one window left
@@ -9703,7 +10438,7 @@ test "windows: :sp splits stacked; each window scrolls independently" {
     // so the separator is row 13 and bottom content starts at row 14.
     try sess.send(":sp\r");
     waited = 0;
-    while (!(grid.contains("topline") and grid.contains("second") and rowContains(&grid, 13, "─"))) {
+    while (!(grid.contains("topline") and grid.contains("second") and rowContains(&grid, 11, "─"))) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -9714,15 +10449,15 @@ test "windows: :sp splits stacked; each window scrolls independently" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     try gridSettle(&sess, &grid, 120, 3000);
-    const top_here = rowContains(&grid, 3, "topline");
-    const bottom_here = rowContains(&grid, 14, "second");
+    const top_here = rowContains(&grid, 1, "topline");
+    const bottom_here = rowContains(&grid, 13, "topline");
     if (!top_here or !bottom_here) {
         std.debug.print("after :sp:\n", .{});
         grid.dump();
     }
     try std.testing.expect(top_here);
     try std.testing.expect(bottom_here);
-    try std.testing.expect(rowContains(&grid, 13, "─"));
+    try std.testing.expect(rowContains(&grid, 11, "─"));
 
     // both windows keep independent viewports: bottom window (focused) scrolls
     // down with G, top window stays on line 1
@@ -9739,7 +10474,7 @@ test "windows: :sp splits stacked; each window scrolls independently" {
         grid.feed(sess.out[sess.used - n .. sess.used]);
     }
     try std.testing.expect(grid.contains("line 6/6"));
-    try std.testing.expect(rowContains(&grid, 3, "topline")); // top window unchanged
+    try std.testing.expect(rowContains(&grid, 1, "topline")); // top window unchanged
 
     const exit_code = try sess.commandAndWaitExit(":qa\r");
     if (exit_code != 0) std.debug.print("oz exited with code {d}\n", .{exit_code});
@@ -9934,7 +10669,7 @@ test "TMP: split/close cycles + Ctrl-w navigation" {
     try std.testing.expect(std.mem.indexOf(u8, all, "leaked") == null);
 }
 
-test "windows: :vs keeps the old window left; :e lands in the left window when split" {
+test "windows: :vs keeps the old window left; :e follows the focused window" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -9962,11 +10697,12 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
         try f.writeStreamingAll(io, content);
     }
 
-    var sess = try Session.spawn(io, &.{ oz_exe_path, na });
+    // Two hidden/active tab labels must fit: this case tests ownership, not overflow.
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, na }, null, 24, 120, dir);
     defer sess.close();
     defer killPid(sess.pid);
 
-    var grid = try Grid.init(alloc);
+    var grid = try Grid.initSizedCols(alloc, 24, 120);
     defer grid.deinit(alloc);
     var waited: i32 = 0;
     while (!grid.contains("NORMAL")) {
@@ -9994,7 +10730,7 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
+        const row = grid.rowText(1);
         const first = std.mem.indexOf(u8, row, "AAA");
         const second = if (first) |f| std.mem.indexOfPos(u8, row, f + 1, "AAA") else null;
         both = first != null and second != null;
@@ -10029,9 +10765,9 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
-        const left_b = std.mem.indexOf(u8, row[0..40], "BBB") != null;
-        const right_a = std.mem.indexOf(u8, row[40..80], "AAA") != null;
+        const row = grid.rowText(1);
+        const left_b = std.mem.indexOf(u8, row[0..60], "BBB") != null;
+        const right_a = std.mem.indexOf(u8, row[60..120], "AAA") != null;
         swapped = left_b and right_a;
     }
     if (!swapped) {
@@ -10047,8 +10783,8 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
     }
     try std.testing.expect(try waitTabs(&sess, &grid, &.{"b.txt"}, &.{"a.txt"}));
 
-    // Ctrl-w l → RIGHT window; :e c.txt STILL lands in the LEFT window (the
-    // open-in-left default), focus follows it; the right half keeps AAA
+    // Ctrl-w l → RIGHT window; :e c.txt replaces only that pane.
+    // The unfocused left pane must retain BBB.
     try sess.send("\x17l");
     waited = 0;
     while (true) {
@@ -10066,8 +10802,8 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
     try sess.send(nc);
     try sess.send("\r");
     waited = 0;
-    var left_c = false;
-    while (!left_c) {
+    var right_c = false;
+    while (!right_c) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -10076,28 +10812,27 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
-        left_c = std.mem.indexOf(u8, row[0..40], "CCC") != null and std.mem.indexOf(u8, row[40..80], "AAA") != null;
+        const row = grid.rowText(1);
+        right_c = std.mem.indexOf(u8, row[0..60], "BBB") != null and std.mem.indexOf(u8, row[60..120], "CCC") != null;
     }
-    if (!left_c) {
+    if (!right_c) {
         std.debug.print("after Ctrl-w l + :e c.txt:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(left_c);
-    // split tab bar: CCC (left pane) AND hidden BBB (last shown in the
-    // left pane) keep tabs in the LEFT zone; AAA's tab stays in the RIGHT
-    // zone — each exactly once
-    if (!(try waitTabs(&sess, &grid, &.{ "c.txt", "b.txt" }, &.{"a.txt"}))) {
+    try std.testing.expect(right_c);
+    // BBB stays left; CCC and the right pane's hidden AAA stay right.
+    // Every buffer tab still appears exactly once.
+    if (!(try waitTabs(&sess, &grid, &.{"b.txt"}, &.{ "c.txt", "a.txt" }))) {
         std.debug.print("tab bar after Ctrl-w l + :e c.txt:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(try waitTabs(&sess, &grid, &.{ "c.txt", "b.txt" }, &.{"a.txt"}));
+    try std.testing.expect(try waitTabs(&sess, &grid, &.{"b.txt"}, &.{ "c.txt", "a.txt" }));
 
-    // :q closes the focused (left) window → only AAA (right) remains
+    // :q closes the focused right window; the left pane still shows BBB.
     try sess.send(":q!\r");
     waited = 0;
-    var only_a = false;
-    while (!only_a) {
+    var only_b = false;
+    while (!only_b) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -10106,12 +10841,12 @@ test "windows: :vs keeps the old window left; :e lands in the left window when s
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
-        const has_a = std.mem.indexOf(u8, row, "AAA") != null;
+        const row = grid.rowText(1);
+        const has_b = std.mem.indexOf(u8, row, "BBB") != null;
         const has_c = std.mem.indexOf(u8, row, "CCC") != null;
-        only_a = has_a and !has_c;
+        only_b = has_b and !has_c;
     }
-    try std.testing.expect(only_a);
+    try std.testing.expect(only_b);
     // back to a single window: the tab bar lists every buffer exactly once
     // (BBB/CCC re-homed to the surviving pane when their window closed)
     try std.testing.expectEqual(@as(usize, 1), countInRow(&grid, 0, "a.txt"));
@@ -10171,7 +10906,7 @@ test "windows: <leader>bh/bl move the buffer to the left/right window; last buff
         fn panes(s: *Session, g: *Grid, left: []const u8, right: []const u8) !bool {
             var w: i32 = 0;
             while (true) {
-                const row = g.rowText(2);
+                const row = g.rowText(1);
                 const l_ok = left.len == 0 or (row.len >= 40 and std.mem.indexOf(u8, row[0..40], left) != null);
                 const r_ok = right.len == 0 or (row.len > 40 and std.mem.indexOf(u8, row[40..], right) != null);
                 const r_gone = right.len != 0 or std.mem.indexOf(u8, row, "│") == null;
@@ -10188,8 +10923,8 @@ test "windows: <leader>bh/bl move the buffer to the left/right window; last buff
         }
     };
 
-    // :vs → both halves show WAA; :e b.txt LANDS IN THE LEFT window (the
-    // open-in-left default: panes hold distinct buffers, focus follows)
+    // :vs → both halves show WAA; explicitly select the left pane
+    // before :e so buffer-move assertions keep testing distinct panes.
     try sess.send(":vs\r");
     try std.testing.expect(try Wait.panes(&sess, &grid, "WAA", "WAA"));
     // the new (focused) pane is the last to show the shared buffer: its
@@ -10199,6 +10934,7 @@ test "windows: <leader>bh/bl move the buffer to the left/right window; last buff
         grid.dump();
     }
     try std.testing.expect(try waitTabs(&sess, &grid, &.{}, &.{"bha.txt"}));
+    try sess.send("\x17h");
     try sess.send(":e ");
     try sess.send(nb);
     try sess.send("\r");
@@ -10234,7 +10970,7 @@ test "windows: <leader>bh/bl move the buffer to the left/right window; last buff
     // window closes — a single pane remains (no split separator on row 1)
     try sess.send(" bh");
     try std.testing.expect(try Wait.panes(&sess, &grid, "WBB", ""));
-    const row = grid.rowText(2);
+    const row = grid.rowText(1);
     const first = std.mem.indexOf(u8, row, "WBB").?;
     try std.testing.expect(std.mem.indexOfPos(u8, row, first + 1, "WBB") == null);
     // single-window tab bar: the buffer's tab appears exactly once
@@ -10377,10 +11113,10 @@ test "windows: both splits keep highlighting when showing different buffers" {
         }
         sess.used += n;
         grid.feed(sess.out[sess.used - n .. sess.used]);
-        const row = grid.rowText(2);
+        const row = grid.rowText(1);
         if (std.mem.indexOf(u8, row[40..80], "const") != null) {
             const c = 40 + std.mem.indexOf(u8, row[40..80], "const").?;
-            right_gold = grid.fg_buf[2 * grid.cols + c] == gold;
+            right_gold = grid.fg_buf[1 * grid.cols + c] == gold;
         }
     }
     if (!right_gold) {
@@ -10505,6 +11241,182 @@ test "lsp: smoke with real gopls (no crash on start/didChange)" {
     try std.testing.expect(ok);
     const exit_code = try sess.commandAndWaitExit(":qa!\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+/// A strict peer: apply UTF-16 ranges to its own document, reject the wrong
+/// wire shape, and report its state on hover (an ordered writer-queue barrier).
+const syncModePeer =
+    \\#!/usr/bin/env python3
+    \\import json, sys, time
+    \\from pathlib import Path
+    \\cap = json.loads(Path('cap.json').read_text())
+    \\mode = cap.get('change', 0) if isinstance(cap, dict) else cap
+    \\hidden = Path('b.zig').is_file()
+    \\original = Path('b.zig' if hidden else 'a.zig').read_bytes().decode()
+    \\doc, opens, edits, valid = original, 0, 0, True
+    \\def offset(pos):
+    \\    lines = doc.split('\n')
+    \\    i, col = pos['line'], pos['character']
+    \\    tail = lines[i].encode('utf-16-le')
+    \\    assert col * 2 <= len(tail)
+    \\    return sum(len(s) + 1 for s in lines[:i]) + len(tail[:col*2].decode('utf-16-le'))
+    \\def send(rid, result):
+    \\    data = json.dumps(dict(jsonrpc='2.0', id=rid, result=result)).encode()
+    \\    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n'%len(data) + data)
+    \\    sys.stdout.buffer.flush()
+    \\while True:
+    \\    header = sys.stdin.buffer.readline()
+    \\    if not header: break
+    \\    length = int(header.split(b':')[1])
+    \\    while sys.stdin.buffer.readline().strip(): pass
+    \\    msg = json.loads(sys.stdin.buffer.read(length))
+    \\    m, p = msg.get('method'), msg.get('params', {})
+    \\    if m == 'initialize':
+    \\        if Path('hold-init').is_file():
+    \\            Path('initializing').touch()
+    \\            while not Path('release-init').is_file(): time.sleep(.01)
+    \\        send(msg['id'], {'capabilities': {'textDocumentSync':cap, 'hoverProvider':True, 'renameProvider':True}})
+    \\    elif m == 'textDocument/didOpen':
+    \\        opens += 1
+    \\        doc = p['textDocument']['text']
+    \\    elif m == 'textDocument/didChange':
+    \\        if hidden and p['textDocument']['uri'] != Path('b.zig').resolve().as_uri(): continue
+    \\        for c in p['contentChanges']:
+    \\            edits += 1
+    \\            valid &= mode != 0 and (mode == 2) == ('range' in c)
+    \\            if 'range' in c:
+    \\                r = c['range']
+    \\                doc = doc[:offset(r['start'])] + c['text'] + doc[offset(r['end']):]
+    \\            else: doc = c['text']
+    \\    elif m == 'textDocument/rename' and hidden:
+    \\        p0 = doc.index('foo')
+    \\        def edit(start, end, text):
+    \\            return {'range':{'start':{'line':0,'character':start},'end':{'line':0,'character':end}},'newText':text}
+    \\        send(msg['id'], {'changes':{p['textDocument']['uri']:[edit(0,3,'APPLIED')],Path('b.zig').resolve().as_uri():[edit(p0,p0+3,'NEW')]}})
+    \\    elif m == 'textDocument/hover' and hidden:
+    \\        send(msg['id'], {'contents': 'HIDDEN=%s=%d' % (doc, edits)})
+    \\    elif m == 'textDocument/hover':
+    \\        state = 'original' if doc == original else 'edited' if doc in (original[1:], original[:-1]) else 'wrong'
+    \\        send(msg['id'], {'contents': 'WIRE-%s-%d-%d-%s' % (valid, opens, edits, state)})
+    \\    elif 'id' in msg: send(msg['id'], None)
+;
+
+test "LSP sync negotiation: server mirror matches edits and undo in each mode" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { cap: []const u8, opens: u8, sync: bool, early: bool = false }{
+        .{ .cap = "1", .opens = 1, .sync = true },
+        .{ .cap = "{\"openClose\":true,\"change\":1}", .opens = 1, .sync = true },
+        .{ .cap = "2", .opens = 1, .sync = true },
+        .{ .cap = "{\"openClose\":true,\"change\":0}", .opens = 1, .sync = false },
+        .{ .cap = "0", .opens = 0, .sync = false },
+        .{ .cap = "{\"openClose\":false,\"change\":2}", .opens = 0, .sync = true, .early = true },
+        .{ .cap = "{\"change\":1}", .opens = 0, .sync = true, .early = true },
+    };
+    for (cases) |case| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try aiWriteFile(io, root, "a.zig", "abc😀\n尾é");
+        try aiWriteFile(io, root, "cap.json", case.cap);
+        if (case.early) try aiWriteFile(io, root, "hold-init", "");
+        try aiWriteFile(io, root, "sync.py", syncModePeer);
+        const peer = try std.fmt.allocPrint(a, "{s}/sync.py", .{root});
+        defer a.free(peer);
+        const file = try std.Io.Dir.cwd().openFile(io, peer, .{});
+        defer file.close(io);
+        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+        const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{peer});
+        defer a.free(env);
+        const oz = try erAbs(io, a, oz_exe_path);
+        defer a.free(oz);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz, "a.zig" }, &.{env}, 24, 100, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, 100);
+        defer grid.deinit(a);
+        if (case.early) {
+            // Remove the last UTF-16 unit before the asynchronous handshake
+            // completes; the peer still owns the original, longer disk text.
+            try waitBarrierMarker(io, a, root, "initializing", 5000);
+            try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+            try sess.send("G$xgg");
+            try gridWaitGone(&sess, &grid, "尾é", 3000);
+            try aiWriteFile(io, root, "release-init", "");
+        }
+        try gridWaitFor(&sess, &grid, "[zls]", 8000);
+        var label: [64]u8 = undefined;
+        try sess.send(if (case.early) "K" else "xK");
+        try gridWaitFor(&sess, &grid, try std.fmt.bufPrint(&label, "WIRE-True-{d}-{d}-{s}", .{
+            case.opens, @intFromBool(case.sync), if (case.sync) "edited" else "original",
+        }), 5000);
+        // Move to dismiss the first hover so even the None case must receive
+        // a fresh response before passing the second assertion.
+        try sess.send("l");
+        try gridWaitGone(&sess, &grid, "WIRE-True", 3000);
+        try sess.send("uK");
+        try gridWaitFor(&sess, &grid, try std.fmt.bufPrint(&label, "WIRE-True-{d}-{d}-original", .{
+            case.opens, @as(u8, if (case.sync) 2 else 0),
+        }), 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+    }
+}
+
+test "LSP hidden dirty document: restart then rename refreshes the mirror before retry" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "a.zig", "aaa");
+    try aiWriteFile(io, root, "b.zig", "abc-foo!");
+    try aiWriteFile(io, root, "inter.txt", "INTERMEDIATE");
+    try aiWriteFile(io, root, "cap.json", "{\"openClose\":false,\"change\":2}");
+    try aiWriteFile(io, root, "sync.py", syncModePeer);
+    const peer = try std.fs.path.join(a, &.{ root, "sync.py" });
+    defer a.free(peer);
+    const file = try std.Io.Dir.cwd().openFile(io, peer, .{});
+    defer file.close(io);
+    try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{peer});
+    defer a.free(env);
+    const oz = try erAbs(io, a, oz_exe_path);
+    defer a.free(oz);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz, "b.zig" }, &.{env}, 24, 100, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 100);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[zls]", 5000);
+    try sess.send("x");
+    try gridWaitGone(&sess, &grid, "abc-foo!", 5000);
+    try gridWaitFor(&sess, &grid, "bc-foo!", 5000);
+    try sess.send(":e inter.txt\r");
+    try gridWaitFor(&sess, &grid, "INTERMEDIATE", 5000);
+    try sess.send(":e a.zig\r");
+    try gridWaitFor(&sess, &grid, "[zls]", 5000);
+    try sess.send("K");
+    // The new server has only the disk version of hidden B.
+    try gridWaitFor(&sess, &grid, "HIDDEN=abc-foo!=0", 5000);
+    try sess.send("l rn\r");
+    try gridWaitFor(&sess, &grid, "StaleDocumentVersion", 5000);
+    try std.testing.expect(!grid.contains("APPLIED"));
+    try sess.send("K");
+    try gridWaitFor(&sess, &grid, "HIDDEN=bc-foo!=1", 5000);
+    try sess.send("l rn\r");
+    try gridWaitFor(&sess, &grid, "APPLIED", 5000);
+    try sess.send("K");
+    // The second rename targets [3,6) in B instead of its old disk [4,7).
+    try gridWaitFor(&sess, &grid, "HIDDEN=bc-NEW!=2", 5000);
+    try sess.send(":e b.zig\r");
+    try gridWaitFor(&sess, &grid, "bc-NEW!", 5000);
+    const target = try std.fs.path.join(a, &.{ root, "b.zig" });
+    defer a.free(target);
+    try expectLspDisk(io, a, target, "abc-foo!");
+    try sess.send(":w\r");
+    try gridWaitFor(&sess, &grid, "written:", 5000);
+    try expectLspDisk(io, a, target, "bc-NEW!");
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
 
 test "lsp: mock server handshake + didChange round-trip (OZ_LSP_CMD)" {
@@ -10632,15 +11544,15 @@ test "lsp: diagnostics push repaints without a keypress (stale mark cleared)" {
             sess.used += n;
             grid.feed(sess.out[sess.used - n .. sess.used]);
         }
-        if (grid.buf[(2 * grid.cols + 1) * 4] == 0xEF and
-            grid.buf[(2 * grid.cols + 1) * 4 + 1] == 0x91 and
-            grid.buf[(2 * grid.cols + 1) * 4 + 2] == 0xA7) mark = true;
+        if (aiFindCell(&grid, "\u{f467}") != null) mark = true;
     }
     if (!mark) {
         std.debug.print("diagnostics mark never appeared without a keypress:\n", .{});
         grid.dump();
     }
     try std.testing.expect(mark);
+    const marked_cell = aiFindCell(&grid, "\u{f467}").?;
+    try std.testing.expectEqual(aiFindCell(&grid, "const a").?.row, marked_cell.row);
 
     // Edit once (didChange → mock pushes the empty list). The mark must
     // vanish with NO further keypress. Ctrl+e hides the completion menu the
@@ -10657,8 +11569,7 @@ test "lsp: diagnostics push repaints without a keypress (stale mark cleared)" {
             sess.used += n;
             grid.feed(sess.out[sess.used - n .. sess.used]);
         }
-        const gutter = grid.buf[(1 * grid.cols + 1) * 4 ..][0..3];
-        if (!(gutter[0] == 0xEF and gutter[1] == 0x91 and gutter[2] == 0xA7)) cleared = true;
+        if (!std.mem.eql(u8, frame.cellText(&grid, marked_cell.row, marked_cell.col), "\u{f467}")) cleared = true;
     }
     if (!cleared) {
         std.debug.print("stale diagnostics mark survived the clear push:\n", .{});
@@ -10729,12 +11640,9 @@ test "lsp: jk exit re-syncs the phantom 'j' removal (no stale diagnostic)" {
             waited += 200;
             if (waited >= 8000) break;
         }
-        var r: usize = 0;
-        while (r < grid.rows) : (r += 1) {
-            const g = grid.buf[(r * grid.cols + 1) * 4 ..][0..3];
-            if (g[0] == 0xEF and g[1] == 0x91 and g[2] == 0xA7) {
-                phantom_seen = true;
-                break;
+        if (aiFindCell(&grid, "\u{f467}")) |mark| {
+            if (aiFindCell(&grid, "jconst a")) |source_cell| {
+                phantom_seen = mark.row == source_cell.row;
             }
         }
     }
@@ -10760,15 +11668,8 @@ test "lsp: jk exit re-syncs the phantom 'j' removal (no stale diagnostic)" {
             waited += 200;
             if (waited >= 8000) break;
         }
-        var r: usize = 0;
-        phantom_gone = true;
-        while (r < grid.rows) : (r += 1) {
-            const g = grid.buf[(r * grid.cols + 1) * 4 ..][0..3];
-            if (g[0] == 0xEF and g[1] == 0x91 and g[2] == 0xA7) {
-                phantom_gone = false;
-                break;
-            }
-        }
+        phantom_gone = aiFindCell(&grid, "\u{f467}") == null and
+            grid.contains("NORMAL") and !grid.contains("jconst a");
     }
     if (!phantom_gone) {
         std.debug.print("phantom j diagnostic stayed after jk exit:\n", .{});
@@ -10863,19 +11764,14 @@ test "lsp: diagnostics — gutter mark, gl, <leader>sd list" {
         }
         // gutter col 1 on screen row 2: the Nerd Font ✖ (nf-fa-times_circle,
         // U+F467 → EF 91 A7) — no longer a bare 'E'
-        if (grid.buf[(2 * grid.cols + 1) * 4] == 0xEF and
-            grid.buf[(2 * grid.cols + 1) * 4 + 1] == 0x91 and
-            grid.buf[(2 * grid.cols + 1) * 4 + 2] == 0xA7) mark = true;
+        if (aiFindCell(&grid, "\u{f467}") != null) mark = true;
     }
     if (!mark) {
-        std.debug.print("no gutter mark; col1={x}{x}{x}\n", .{
-            grid.buf[(2 * grid.cols + 1) * 4],
-            grid.buf[(2 * grid.cols + 1) * 4 + 1],
-            grid.buf[(2 * grid.cols + 1) * 4 + 2],
-        });
+        std.debug.print("no gutter diagnostic mark\n", .{});
         grid.dump();
     }
     try std.testing.expect(mark);
+    try std.testing.expectEqual(aiFindCell(&grid, "const a").?.row, aiFindCell(&grid, "\u{f467}").?.row);
 
     // <leader>sd → diagnostics list with "1: mock error"
     try sess.send(" sd");
@@ -11002,37 +11898,25 @@ test "lsp: navigation — K hover, gd jump, gr list, gs signature" {
     }
     try std.testing.expect(grid.contains("second line"));
     try std.testing.expect(grid.contains("third line"));
-    // The panel must be a solid theme-colored block: the row holding
-    // "second line" (short text, 11 chars) has its padding cells past the
-    // text filled with bg_float (0x223249), not the editor background —
-    // the "edge not covered by the theme" bug. Check the region between the
-    // two │ borders of that hover row.
+    // The hover fits its actual contents instead of reserving a fixed 60
+    // columns. Inspect the real cell borders and every background cell,
+    // retaining a short-row padding assertion rather than weakening to text.
+    try gridSettle(&sess, &grid, 100, 3000);
     {
-        var r: usize = 0;
-        var found_row: ?usize = null;
-        while (r < grid.rows) : (r += 1) {
-            if (std.mem.indexOf(u8, grid.rowText(r), "second line") != null) {
-                found_row = r;
-                break;
-            }
-        }
-        if (found_row) |fr| {
-            // The hover row is "│" + 60 content cells + "│". Locate the left
-            // border: rowText is ASCII up to it (gutter digits), so its byte
-            // offset is the box's first cell.
-            const row_text = grid.rowText(fr);
-            const left = std.mem.indexOf(u8, row_text, "│") orelse {
-                std.debug.print("hover row has no left border:\n", .{});
-                grid.dump();
-                return error.TestUnexpectedResult;
-            };
-            // Every cell of the box (borders + text + padding after a short
-            // line) must be bg_float — no editor-background gap at the edge.
-            const hline_fg: u32 = packRgb(0x22, 0x32, 0x49);
-            var c: usize = left;
-            while (c < left + 62) : (c += 1) {
-                if (grid.bg_buf[fr * grid.cols + c] != hline_fg) {
-                    std.debug.print("hover row cell {d} not bg_float (bg={x})\n", .{ c, grid.bg_buf[fr * grid.cols + c] });
+        const row = findRow(&grid, "second line") orelse return error.TestUnexpectedResult;
+        const left = glyphCol(&grid, row, "│", 0) orelse return error.TestUnexpectedResult;
+        const right = glyphCol(&grid, row, "│", left + 1) orelse return error.TestUnexpectedResult;
+        const text_col = aiCellIndexOf(&grid, row, "second line") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(text_col > left and text_col + "second line".len < right);
+        var top = row;
+        while (top > 0 and !(cellStartsWith(&grid, top, left, "╭") and cellStartsWith(&grid, top, right, "╮"))) top -= 1;
+        const bottom = try assertPopupBoxAt(&grid, top, left, right);
+        try std.testing.expect(top < row and row < bottom);
+        const float_bg = packRgb(0x22, 0x32, 0x49);
+        for (top..bottom + 1) |r| {
+            for (left..right + 1) |c| {
+                if (grid.bg_buf[r * grid.cols + c] != float_bg) {
+                    std.debug.print("hover box cell ({d},{d}) not bg_float (bg={x})\n", .{ r, c, grid.bg_buf[r * grid.cols + c] });
                     grid.dump();
                     return error.TestUnexpectedResult;
                 }
@@ -11234,7 +12118,7 @@ test "lsp: completion — Ctrl+n lists server items, Enter accepts" {
     // the last line (grid row 3) is replaced by "mockItem".
     try sess.send("\r");
     waited = 0;
-    while (!rowContains(&grid, 4, "mockItem")) {
+    while (!rowContains(&grid, 3, "mockItem")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -11243,13 +12127,13 @@ test "lsp: completion — Ctrl+n lists server items, Enter accepts" {
             sess.used += n;
             grid.feed(sess.out[sess.used - n .. sess.used]);
         }
-        if (rowContains(&grid, 4, "mockItem")) break;
+        if (rowContains(&grid, 3, "mockItem")) break;
     }
-    if (!rowContains(&grid, 4, "mockItem")) {
+    if (!rowContains(&grid, 3, "mockItem")) {
         std.debug.print("lsp completion accept failed:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 4, "mockItem"));
+    try std.testing.expect(rowContains(&grid, 3, "mockItem"));
 
     // Esc exits the insert session; then :qa quits.
     try sess.send("\x1b");
@@ -11438,7 +12322,7 @@ test "lsp: auto-suggest fires on '.' (trigger character, e.g. 'b.')" {
     // (the menu is closed by accept, so one Esc suffices), then :qa.
     try sess.send("\r");
     waited = 0;
-    while (!rowContains(&grid, 2, "mockItem")) {
+    while (!rowContains(&grid, 1, "mockItem")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -11447,13 +12331,13 @@ test "lsp: auto-suggest fires on '.' (trigger character, e.g. 'b.')" {
             sess.used += n;
             grid.feed(sess.out[sess.used - n .. sess.used]);
         }
-        if (rowContains(&grid, 2, "mockItem")) break;
+        if (rowContains(&grid, 1, "mockItem")) break;
     }
-    if (!rowContains(&grid, 2, "mockItem")) {
+    if (!rowContains(&grid, 1, "mockItem")) {
         std.debug.print("trigger accept failed:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 2, "mockItem"));
+    try std.testing.expect(rowContains(&grid, 1, "mockItem"));
     try sess.send("\x1b");
     waited = 0;
     while (grid.contains("INSERT")) {
@@ -11645,7 +12529,7 @@ test "lsp: accepting a snippet candidate inserts its clean label" {
     // ↓↓ → third item → Enter accepts "mockSnippet" (clean label, no ${1:)
     try sess.send("\x1b[B\x1b[B\r");
     waited = 0;
-    while (!rowContains(&grid, 3, "mockSnippet")) {
+    while (!rowContains(&grid, 2, "mockSnippet")) {
         const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (n == 0) {
             waited += 200;
@@ -11654,13 +12538,13 @@ test "lsp: accepting a snippet candidate inserts its clean label" {
             sess.used += n;
             grid.feed(sess.out[sess.used - n .. sess.used]);
         }
-        if (rowContains(&grid, 3, "mockSnippet")) break;
+        if (rowContains(&grid, 2, "mockSnippet")) break;
     }
-    if (!rowContains(&grid, 3, "mockSnippet") or grid.contains("${1:")) {
+    if (!rowContains(&grid, 2, "mockSnippet") or grid.contains("${1:")) {
         std.debug.print("snippet accept corrupted the text:\n", .{});
         grid.dump();
     }
-    try std.testing.expect(rowContains(&grid, 3, "mockSnippet"));
+    try std.testing.expect(rowContains(&grid, 2, "mockSnippet"));
     try std.testing.expect(!grid.contains("${1:")); // no placeholder garbage
 
     // exit insert, then :qa
@@ -12152,6 +13036,61 @@ test "lsp: signature help — typing ( shows the callee signature" {
     }
     try std.testing.expect(std.mem.indexOf(u8, sess.out[0..sess.used], "leaked") == null);
 }
+test "lsp: signature box aligns literal wide text, blank rows and clipped text in each pane" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (0..30) |_| try text.appendSlice(a, "const argument = 1;\n");
+    try writeTestFile(io, root, "sig.zig", text.items);
+    const path = try std.fs.path.join(a, &.{ root, "sig.zig" });
+    defer a.free(path);
+    for ([_]u16{ 80, 120, 40, 60, 120 }, 0..) |cols, i| {
+        const split = i == 4;
+        var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{
+            "OZ_LSP_CMD=zig-out/bin/mock_lsp", "OZ_MOCK_SCRIPT=rich",
+        }, 24, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "argument", 8000);
+        if (split) {
+            try sess.send(":vs\r");
+            try gridSettle(&sess, &grid, 80, 1200);
+        }
+        // Exercise placement below a top caret and above a bottom caret.
+        if (i % 2 == 1 or split) try sess.send("G");
+        try sess.send("$a(");
+        try gridWaitFor(&sess, &grid, "mockSig(中文)", 8000);
+        try gridSettle(&sess, &grid, 80, 1000);
+        const sig = termFindText(&grid, "mockSig") orelse return error.TestUnexpectedResult;
+        const top = sig.row - 1;
+        const left = glyphCol(&grid, top, "╭", 0) orelse return error.TestUnexpectedResult;
+        const right = glyphCol(&grid, top, "╮", left + 1) orelse return error.TestUnexpectedResult;
+        const bottom = try assertPopupBoxAt(&grid, top, left, right);
+        try std.testing.expectEqual(top + 4, bottom);
+        try std.testing.expect(right < grid.cols and bottom < grid.rows - 1);
+        if (split) try std.testing.expect(left >= cols / 2);
+        if (cols >= 80 and !split) try std.testing.expectEqual(@as(usize, 62), right + 1 - left);
+        if (i % 2 == 1 or split) try std.testing.expect(bottom < grid.row) else try std.testing.expect(top > grid.row);
+        const bg = frame.cellBg(&grid, top, right);
+        try std.testing.expect(bg != 0);
+        for (top + 1..bottom) |row| {
+            for (left..right + 1) |col| try std.testing.expectEqual(bg, frame.cellBg(&grid, row, col));
+            try std.testing.expectEqual(right, glyphCol(&grid, row, "│", left + 1) orelse return error.TestUnexpectedResult);
+        }
+        for (left + 1..right) |col| try std.testing.expectEqualStrings(" ", frame.cellText(&grid, top + 2, col));
+        try std.testing.expect(!grid.contains("_tail"));
+        try sess.send("\x1b");
+        try gridWaitGone(&sess, &grid, "mockSig", 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
 test "lsp: editing — rename, format, inlay hints, outline" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -12534,7 +13473,7 @@ test "lsp: inlay hints cover the whole viewport in a tall window" {
 // the previous window's file: didChange edits from the focused window
 // reach the WRONG document on the server, whose copy of the edited file
 // goes stale — so its inlay hints (and hover/diagnostics) silently refer
-// to old text. Flow: :vs → :e B (lands LEFT) → Ctrl-w l (right = A) →
+// to old text. Flow: :vs → Ctrl-w h → :e B (LEFT) → Ctrl-w l (right = A) →
 // edit A → Ctrl-w h (left = B) → <leader>ti. The mock echoes its
 // recorded text: a didChange that wrongly targeted B leaves B's copy
 // corrupted with A's edit (": b0 = 0;x") while the correct flow leaves
@@ -12623,8 +13562,9 @@ test "lsp: Ctrl-w focus switch retargets the client to the window's buffer" {
     }
     try std.testing.expect(split);
 
-    // :e B — lands in the LEFT window (firstLeaf) and retargets the client
-    // to B (switchTo → ensureLsp). The right window keeps showing A.
+    // Explicitly choose LEFT, then :e B retargets the client there.
+    // The subsequent Ctrl-w l must still retarget back to A.
+    try sess.send("\x17h");
     try sess.send(":e ");
     try sess.send(name_b);
     try sess.send("\r");
@@ -12705,7 +13645,7 @@ test "lsp: Ctrl-w focus switch retargets the client to the window's buffer" {
 // to whichever buffer was FOCUSED when they were fetched — so a split
 // window showing a DIFFERENT buffer must never splice them into its own
 // text (same line numbers, but the labels and byte columns describe the
-// OTHER document). Flow: :vs → :e R (lands LEFT, focused; hints load for
+// OTHER document). Flow: :vs → Ctrl-w h → :e R (LEFT, focused; hints load for
 // R) → the RIGHT window (still showing L) must render NO R hints; then
 // Ctrl-w l (RIGHT = L focused; hints load for L) → the LEFT window
 // (still showing R) must render NO L hints. The mock's `inlay_range`
@@ -12797,9 +13737,9 @@ test "lsp: split windows with different buffers never splice foreign inlay hints
     }
     try std.testing.expect(split);
 
-    // :e R — lands in the LEFT window (firstLeaf) and retargets the LSP
-    // client to R. The LEFT window is focused, so R's hints load there;
-    // the RIGHT window still shows L.
+    // Explicitly choose LEFT before :e R; the RIGHT pane retains L.
+    // Focus switching must still replace all document-specific hints.
+    try sess.send("\x17h");
     try sess.send(":e ");
     try sess.send(name_r);
     try sess.send("\r");
@@ -13510,26 +14450,26 @@ test "H/M/L move in the viewport; zz/zt/zb scroll around the cursor" {
     // zz: cursor line 60 → view_top = 60 - 21/2 = 50 → first row "line 051";
     // the cursor itself stays on line 61
     try sess.send("zz");
-    try std.testing.expect(try Wait.until(&sess, &grid, "line 051", 2));
+    try std.testing.expect(try Wait.until(&sess, &grid, "line 050", 1));
     try std.testing.expect(grid.contains("line 61/101"));
 
     // zt: cursor line at the top → first row "line 061"
     try sess.send("zt");
-    try std.testing.expect(try Wait.until(&sess, &grid, "line 061", 2));
+    try std.testing.expect(try Wait.until(&sess, &grid, "line 061", 1));
     try std.testing.expect(grid.contains("line 61/101"));
 
     // zb: cursor line at the bottom → view_top = 60 - 20 = 40 → "line 041"
     try sess.send("zb");
-    try std.testing.expect(try Wait.until(&sess, &grid, "line 041", 2));
+    try std.testing.expect(try Wait.until(&sess, &grid, "line 040", 1));
     try std.testing.expect(grid.contains("line 61/101"));
 
     // H: first visible line (view_top 40) → line 41
     try sess.send("H");
-    try std.testing.expect(try Wait.until(&sess, &grid, "line 41/101", -1));
+    try std.testing.expect(try Wait.until(&sess, &grid, "line 40/101", -1));
 
     // M: middle visible line = 40 + (21-1)/2 = 50 → line 51
     try sess.send("M");
-    try std.testing.expect(try Wait.until(&sess, &grid, "line 51/101", -1));
+    try std.testing.expect(try Wait.until(&sess, &grid, "line 50/101", -1));
 
     // L: last visible line = 40 + 20 = 60 → line 61
     try sess.send("L");
@@ -13668,6 +14608,416 @@ test "folds: za toggles, zM/zR close/open all, j/k skip closed folds" {
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
+test "folds: edits elsewhere keep closed folds closed" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var name_buf: [128:0]u8 = undefined;
+    const name = try bufPrintZ(&name_buf, "/tmp/oz_e2e_{d}_{d}fold_edit.py", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\top
+            \\def alpha():
+            \\    body a1
+            \\    body a2
+            \\def beta():
+            \\    body b1
+            \\tail
+        );
+    }
+
+    var sess = try Session.spawn(io, &.{ oz_exe_path, name });
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "body a1", 5000);
+
+    // close alpha's fold (cursor on its header)
+    try sess.send("jza");
+    try gridWaitFor(&sess, &grid, "… 2 lines", 5000);
+    try gridWaitGone(&sess, &grid, "body a1", 5000);
+
+    // dd on a REAL line above the fold: the header shifts up one line and the
+    // block must stay closed. (Regression: every edit cleared the fold set.)
+    const dd_mark = sess.used;
+    try sess.send("ggdd");
+    try gridWaitFor(&sess, &grid, "line 1/6", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try std.testing.expect(rowContains(&grid, 1, "def alpha"));
+    // No flash: the body must never be painted in the redraw triggered by the
+    // edit (a transient unfold would put it in the raw ANSI stream even if the
+    // final frame folded it again).
+    try std.testing.expect(std.mem.indexOf(u8, sess.out[dd_mark..sess.used], "body a1") == null);
+
+    // undo/redo of that edit keep the surviving fold closed.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "line 1/7", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "line 1/6", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+
+    // A linewise paste above the block moves it (and its identity) down one
+    // line; the fold stays closed.
+    try sess.send("yyP");
+    try gridWaitFor(&sess, &grid, "line 1/7", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "line 1/6", 5000);
+
+    // :%s edits a line INSIDE the closed body. The body text may change but
+    // the block must not expand.
+    try sess.send(":%s/body a1/BODY_A1/\r");
+    _ = try uiPump(&sess, &grid, 400);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("BODY_A1"));
+    // Opening the fold shows the updated body.
+    try sess.send("za");
+    try gridWaitFor(&sess, &grid, "BODY_A1", 5000);
+    try gridWaitGone(&sess, &grid, "… 2 lines", 5000);
+
+    // Deleting the header really removes the block: the fold is dropped.
+    try sess.send("gg");
+    try sess.send("za");
+    try gridWaitFor(&sess, &grid, "… 2 lines", 5000);
+    try sess.send("dd");
+    try gridWaitFor(&sess, &grid, "line 1/5", 5000);
+    try std.testing.expect(!grid.contains("… 2 lines"));
+    try std.testing.expect(grid.contains("body a2"));
+    // Undo restores the text but does not resurrect the dropped fold
+    // (vim: fold state is not part of undo).
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "line 1/6", 5000);
+    try std.testing.expect(!grid.contains("… 2 lines"));
+
+    const exit_code = try sess.commandAndWaitExit(":qa!\r");
+    if (exit_code != 0) std.debug.print("fold edit exit {d}\n", .{exit_code});
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+test "folds: split windows keep closed folds through edits" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var name_buf: [128:0]u8 = undefined;
+    const name = try bufPrintZ(&name_buf, "/tmp/oz_e2e_{d}_{d}fold_split.py", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\top
+            \\def alpha():
+            \\    body a1
+            \\    body a2
+            \\def beta():
+            \\    body b1
+            \\tail
+        );
+    }
+
+    var sess = try Session.spawn(io, &.{ oz_exe_path, name });
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "body a1", 5000);
+
+    try sess.send("jza");
+    try gridWaitFor(&sess, &grid, "… 2 lines", 5000);
+    try gridWaitGone(&sess, &grid, "body a1", 5000);
+
+    // :vs — both panes show the same buffer, hence the same closed fold.
+    try sess.send(":vs\r");
+    var waited: i32 = 0;
+    while (true) {
+        if (rowContains(&grid, 2, "│") and
+            std.mem.count(u8, grid.rowText(2), "… 2 lines") >= 1) break;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 100);
+        if (n == 0) {
+            waited += 100;
+            if (waited >= 5000) break;
+            continue;
+        }
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    try std.testing.expect(rowContains(&grid, 2, "│"));
+    try std.testing.expect(!grid.contains("body a1"));
+
+    // Edit AFTER the folds in the focused (right) window: deleting beta's
+    // body line must not expand alpha's closed block in either pane.
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "line 7/7", 5000);
+    const dd_mark = sess.used;
+    try sess.send("kdd");
+    try gridWaitFor(&sess, &grid, "line 6/6", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try std.testing.expect(std.mem.indexOf(u8, sess.out[dd_mark..sess.used], "body a1") == null);
+    // Undo restores the deleted line (cursor at the restored span start,
+    // which is line 6); the fold is still closed in both panes.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "line 6/7", 5000);
+    try std.testing.expect(grid.contains("… 2 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+
+    const exit_code = try sess.commandAndWaitExit(":qa!\r");
+    if (exit_code != 0) std.debug.print("fold split exit {d}\n", .{exit_code});
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+fn gitBadgeFixture(io: Io, root: []const u8, script: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const result = try std.process.run(alloc, io, .{ .argv = &.{ "sh", "-ec", script }, .cwd = .{ .path = root } });
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("Git fixture failed: {s}\n", .{result.stderr});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "navigator git badges: XY, conflicts, deleted parent, live save/stage/checkout, compact row targets" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 120, 80 }) |cols| {
+        const root = try std.fmt.allocPrint(alloc, "/tmp/oz_git_badges_{d}_{d}", .{ linux.getpid(), cols });
+        defer alloc.free(root);
+        try std.Io.Dir.cwd().createDirPath(io, root);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try gitBadgeFixture(io, root,
+            \\git init -q -b main
+            \\git config user.email e2e@example.com
+            \\git config user.name E2E
+            \\mkdir nested
+            \\printf '%s\n' base > nested/child
+            \\for p in clean conflict mixed old staged '文件 long filename with spaces'; do printf '%s\n' "$p" > "$p"; done
+            \\echo ignored > .gitignore
+            \\git add . && git commit -qm initial
+            \\git switch -qc other
+            \\echo other > conflict && git commit -qam other
+            \\git switch -q main
+            \\echo main > conflict && git commit -qam main
+            \\if git merge --no-edit other; then exit 1; fi
+            \\rm nested/child
+            \\git mv old renamed
+            \\echo staged >> mixed && echo staged >> staged && git add mixed staged
+            \\echo worktree >> mixed && echo changed >> '文件 long filename with spaces'
+            \\touch ignored untracked
+        );
+        const clean = try std.fs.path.join(alloc, &.{ root, "clean" });
+        defer alloc.free(clean);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, clean }, &.{}, 24, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 24, cols);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+        try sess.send(" e");
+        const first = navBodyRow();
+        try gridWaitRowContains(&sess, &grid, first, "*│", 8000);
+        const badges = [_][]const u8{ " *", "  ", "UU", "  ", "MM", "R.", "M.", "??", ".M" };
+        const names = [_][]const u8{ "nested", "clean", "conflict", "ignored", "mixed", "renamed", "staged", "untracked", "文件" };
+        const col = nav_model.panel_width - 3;
+        for (badges, names, 0..) |badge, name, i| {
+            try gridWaitRowContains(&sess, &grid, first + i, name, 2000);
+            try std.testing.expectEqualStrings(badge[0..1], frame.cellText(&grid, first + i, col));
+            try std.testing.expectEqualStrings(badge[1..2], frame.cellText(&grid, first + i, col + 1));
+        }
+        try gridWaitRowContains(&sess, &grid, first + 8, "… .M│", 2000);
+        try std.testing.expectEqual(frame.cellBg(&grid, first, 3), frame.cellBg(&grid, first, col + 1));
+
+        // External Git and disk operations refresh on an idle editor.
+        try gitBadgeFixture(io, root,
+            \\git restore --source=HEAD --staged --worktree -- nested/child
+            \\git add '文件 long filename with spaces'
+            \\echo news >> staged
+        );
+        try gridWaitRowContains(&sess, &grid, first + 8, "M.│", 8000);
+        try gridWaitRowContains(&sess, &grid, first + 6, "MM│", 2000);
+        try std.testing.expectEqualStrings(" ", frame.cellText(&grid, first, col + 1));
+        // Expand by clicking the badge's former cell, collapse via keyboard.
+        try mouseClickAt(&sess, col + 1, first);
+        try gridWaitRowContains(&sess, &grid, first + 1, "child", 3000);
+        try sess.send("h");
+        try gridWaitRowContains(&sess, &grid, first + 1, "clean", 3000);
+
+        if (cols == 120) {
+            try sess.send("\x17liunsaved\x1b");
+            try gridWaitFor(&sess, &grid, "unsaved", 3000);
+            try gitBadgeFixture(io, root, "echo again >> renamed");
+            try gridWaitRowContains(&sess, &grid, first + 5, "RM│", 8000);
+            try std.testing.expectEqualStrings(" ", frame.cellText(&grid, first + 1, col + 1));
+            try sess.send(":w\r");
+            try gridWaitRowContains(&sess, &grid, first + 1, ".M│", 5000);
+            try sess.send("\x17h");
+        }
+        try gitBadgeFixture(io, root, "git merge --quit && git switch --discard-changes -q other");
+        try gridWaitRowContains(&sess, &grid, first + 2, "  │", 8000);
+        try std.testing.expectEqualStrings(" ", frame.cellText(&grid, first + 2, col));
+        // Move Files to a non-repository parent, dropping its old snapshot.
+        try sess.send("\x7f");
+        try gridWaitGone(&sess, &grid, "??│", 4000);
+        try aiQuit(&sess);
+    }
+}
+
+test "navigator git badges: live directory entries keep selected path, expanded children and grapheme-aligned badges" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, "/tmp/oz_nav_entries_{d}", .{linux.getpid()});
+    defer a.free(root);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try gitBadgeFixture(io, root,
+        \\git init -q && mkdir sub
+        \\for f in sub/keep sub/old sub/unlink 'hand👋🏿.txt' plain.txt z-focus; do echo "$f" > "$f"; done
+        \\git add . && git -c user.name=E2E -c user.email=e2e@example.com commit -qm initial
+        \\echo changed >> 'hand👋🏿.txt' && echo changed >> plain.txt
+    );
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "z-focus" }, &.{}, 24, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try sess.send(" e");
+    const first = navBodyRow();
+    const divider = nav_model.panel_width - 1;
+    for ([_]usize{ first + 1, first + 2 }) |r| {
+        try gridWaitRowContains(&sess, &grid, r, ".M│", 5000);
+        try std.testing.expectEqualStrings(".", frame.cellText(&grid, r, divider - 2));
+        try std.testing.expectEqualStrings("M", frame.cellText(&grid, r, divider - 1));
+        try std.testing.expectEqualStrings("│", frame.cellText(&grid, r, divider));
+        try std.testing.expectEqualStrings(" ", frame.cellText(&grid, r, divider + 1));
+    }
+    try sess.send("lG");
+    try gridWaitRowContains(&sess, &grid, first + 3, "unlink", 3000);
+    try gitBadgeFixture(io, root,
+        \\touch a-new-root sub/new-child
+        \\git mv sub/old sub/renamed
+        \\rm sub/unlink
+    );
+    try gridWaitRowContains(&sess, &grid, first + 4, "a-new-root", 8000);
+    try gridWaitRowContains(&sess, &grid, first + 4, "??│", 3000);
+    try gridWaitRowContains(&sess, &grid, first + 2, "new-child", 3000);
+    try gridWaitRowContains(&sess, &grid, first + 3, "renamed", 3000);
+    try gridWaitRowContains(&sess, &grid, first + 3, "R.│", 3000);
+    try std.testing.expect(!grid.contains("unlink"));
+    try std.testing.expect(!aiRowContains(&grid, first + 2, "old"));
+    try std.testing.expect(aiRowContains(&grid, grid.row, "z-focus"));
+
+    // These two untracked paths vanish from porcelain as well as the tree.
+    try gitBadgeFixture(io, root, "rm a-new-root sub/new-child");
+    try gridWaitGone(&sess, &grid, "a-new-root", 8000);
+    try gridWaitGone(&sess, &grid, "new-child", 3000);
+    try std.testing.expect(aiRowContains(&grid, first + 1, "keep"));
+    try std.testing.expect(aiRowContains(&grid, grid.row, "z-focus"));
+    try aiQuit(&sess);
+}
+
+test "navigator git badges: switching linked worktrees while a status reply is held" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const fixture = try std.fmt.allocPrint(a, "/tmp/oz_nav_worktrees_{d}", .{linux.getpid()});
+    defer a.free(fixture);
+    try std.Io.Dir.cwd().createDirPath(io, fixture);
+    defer std.Io.Dir.cwd().deleteTree(io, fixture) catch {};
+    try gitBadgeFixture(io, fixture,
+        \\git init -q first
+        \\echo base > first/same
+        \\git -C first add same
+        \\git -C first -c user.name=E2E -c user.email=e2e@example.com commit -qm initial
+        \\git -C first worktree add --detach -q ../second HEAD
+        \\echo first >> first/same
+        \\echo second >> second/same && git -C second add same
+        \\mkdir bin
+        \\cat > bin/git <<'SH'
+        \\#!/bin/sh
+        \\case " $* " in
+        \\  *" --porcelain=v1 "*) dir=${PWD##*/}; touch "../started-$dir"
+        \\    while [ ! -f "../release-$dir" ]; do sleep 0.02; done ;;
+        \\esac
+        \\exec /usr/bin/git "$@"
+        \\SH
+        \\chmod +x bin/git
+    );
+    const first = try std.fs.path.join(a, &.{ fixture, "first" });
+    defer a.free(first);
+    const path = try std.fmt.allocPrint(a, "PATH={s}/bin:/usr/bin:/bin", .{fixture});
+    defer a.free(path);
+    const command = try std.fmt.allocPrint(a, ":e {s}/second/same\r", .{fixture});
+    defer a.free(command);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "same" }, &.{path}, 24, 120, first);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try sess.send(" e");
+    try std.testing.expect(try erWaitBarrier(io, fixture, "started-first", 5000));
+    try sess.send(command);
+    try gridWaitFor(&sess, &grid, "second", 5000);
+    try sess.send(" e");
+    try gridWaitRowContains(&sess, &grid, navBodyRow(), "same", 3000);
+    try writeTestFile(io, fixture, "release-first", "");
+    try std.testing.expect(try erWaitBarrier(io, fixture, "started-second", 5000));
+    _ = try uiPump(&sess, &grid, 100);
+    try std.testing.expect(!aiRowContains(&grid, navBodyRow(), ".M│"));
+    try writeTestFile(io, fixture, "release-second", "");
+    try gridWaitRowContains(&sess, &grid, navBodyRow(), "M.│", 5000);
+    try aiQuit(&sess);
+}
+
+test "git review: deleted worktree source keeps the patch open even for a cached buffer" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var buf: [160]u8 = undefined;
+    const dir = try aiMockDir(io, &buf);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try writeTestFile(io, dir, "removed.txt", "DELETED_REVIEW_CONTENT\n");
+    try writeTestFile(io, dir, "current.txt", "ACTIVE_SOURCE_BUFFER\n");
+    a.free(try runCmdCapture(io, a, &.{ "git", "init", "-q" }, dir));
+    a.free(try runCmdCapture(io, a, &.{ "git", "add", "." }, dir));
+    a.free(try runCmdCapture(io, a, &.{ "git", "-c", "user.name=Review", "-c", "user.email=review@example.invalid", "commit", "-qm", "root" }, dir));
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "removed.txt" }, null, 24, 80, dir);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "DELETED_REVIEW_CONTENT", 6000);
+    try sess.send(":e current.txt\r");
+    try gridWaitFor(&sess, &grid, "ACTIVE_SOURCE_BUFFER", 5000);
+    const path = try std.fs.path.join(a, &.{ dir, "removed.txt" });
+    defer a.free(path);
+    try Io.Dir.cwd().deleteFile(io, path);
+    try sess.send(":GitReview\r");
+    try gridWaitFor(&sess, &grid, "Unstaged", 6000);
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "DELETED_REVIEW_CONTENT", 6000);
+    try sess.send("o");
+    try gridWaitFor(&sess, &grid, "Source unavailable in this worktree", 4000);
+    try std.testing.expect(grid.contains("Git Review"));
+    try sess.send("q");
+    try gridWaitFor(&sess, &grid, "ACTIVE_SOURCE_BUFFER", 4000);
+    try std.testing.expect(!pathExists(io, path));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
 test "git: gutter signs, ]c hunk jump, hunk stage/reset, blame ghost, branch" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -13770,8 +15120,8 @@ test "git: gutter signs, ]c hunk jump, hunk stage/reset, blame ghost, branch" {
     defer alloc.free(needle3);
     try std.testing.expect(try Wait.until(&sess, &grid, needle3));
 
-    // <leader>hs stages the hunk under the cursor (whole @@ block)
-    try sess.send(" hs");
+    // <leader>gs stages the hunk under the cursor (whole @@ block)
+    try sess.send(" gs");
     var staged = try runCmdCapture(io, alloc, &.{ "git", "diff", "--cached", "--", "a.txt" }, dir);
     defer alloc.free(staged);
     var waited: i32 = 0;
@@ -13790,8 +15140,8 @@ test "git: gutter signs, ]c hunk jump, hunk stage/reset, blame ghost, branch" {
     defer alloc.free(needle17);
     try std.testing.expect(try Wait.until(&sess, &grid, needle17));
 
-    // <leader>hr resets that hunk: NEW leaves the working tree
-    try sess.send(" hr");
+    // <leader>gr resets that hunk: NEW leaves the working tree
+    try sess.send(" gr");
     var work_diff = try runCmdCapture(io, alloc, &.{ "git", "diff", "--", "a.txt" }, dir);
     defer alloc.free(work_diff);
     waited = 0;
@@ -13890,13 +15240,13 @@ test "git: blame ghost stays inside its pane in a split" {
     // divider, then use its cell coordinate rather than slicing UTF-8 at
     // byte 40 (the divider itself occupies three bytes).
     const split_deadline = std.Io.Timestamp.now(io, .awake).nanoseconds + 5000 * std.time.ns_per_ms;
-    while (glyphCol(&grid, 2, "│", 0) == null and std.Io.Timestamp.now(io, .awake).nanoseconds < split_deadline) {
+    while (glyphCol(&grid, 1, "│", 0) == null and std.Io.Timestamp.now(io, .awake).nanoseconds < split_deadline) {
         const nn = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
         if (nn == 0) continue;
         sess.used += nn;
         grid.feed(sess.out[sess.used - nn .. sess.used]);
     }
-    const pane_boundary = glyphCol(&grid, 2, "│", 0) orelse return error.TestUnexpectedResult;
+    const pane_boundary = glyphCol(&grid, 1, "│", 0) orelse return error.TestUnexpectedResult;
     try sess.send("\x17h");
     // the current-line blame ghost appears on the cursor line. It must be
     // clipped to the LEFT pane: its TAIL ("init", the commit summary,
@@ -13907,8 +15257,8 @@ test "git: blame ghost stays inside its pane in a split" {
     var placed = false;
     var waited: i32 = 0;
     while (!placed and waited < 5000) {
-        const row1 = grid.rowText(2);
-        const left = row1[0..grid.rowByteOf(2, pane_boundary)];
+        const row1 = grid.rowText(1);
+        const left = row1[0..grid.rowByteOf(1, pane_boundary)];
         if (std.mem.indexOf(u8, left, "E2E") != null) {
             placed = true;
             break;
@@ -13926,14 +15276,14 @@ test "git: blame ghost stays inside its pane in a split" {
     // tail on the right; latching that while Ctrl-w h is pending is a false
     // leak, and a partial ANSI write is not a completed frame either.
     try gridSettle(&sess, &grid, 300, 5000);
-    try std.testing.expectEqual(@as(?usize, pane_boundary), glyphCol(&grid, 2, "│", 0));
-    const final_row = grid.rowText(2);
-    const final_left = final_row[0..grid.rowByteOf(2, pane_boundary)];
-    const final_right = final_row[grid.rowByteOf(2, pane_boundary + 1)..];
+    try std.testing.expectEqual(@as(?usize, pane_boundary), glyphCol(&grid, 1, "│", 0));
+    const final_row = grid.rowText(1);
+    const final_left = final_row[0..grid.rowByteOf(1, pane_boundary)];
+    const final_right = final_row[grid.rowByteOf(1, pane_boundary + 1)..];
     placed = placed and std.mem.indexOf(u8, final_left, "E2E") != null;
     const leaked = std.mem.indexOf(u8, final_right, "init") != null;
     if (!placed or leaked) {
-        std.debug.print("ghost placement: placed={} leaked={} row1='{s}'\n", .{ placed, leaked, grid.rowText(2) });
+        std.debug.print("ghost placement: placed={} leaked={} row1='{s}'\n", .{ placed, leaked, grid.rowText(1) });
         grid.dump();
     }
     try std.testing.expect(placed);
@@ -14017,7 +15367,7 @@ test "git: blame ghost clips before the agent rail (120 dock / 80 drawer)" {
         // The rail's own text was not overwritten (draw order + clipping).
         // The ghost now starts on the first content row, which lines up with
         // the rail's first thread row (the workspace line is one row up).
-        try std.testing.expect(aiRowContains(&grid, row, "thread 1"));
+        try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 1"));
         // The ghost's tail (the commit summary) is truncated before the rail.
         try std.testing.expect(std.mem.indexOf(u8, grid.rowText(row), "init") == null);
         // And the visible prefix is still in the editor pane, not the rail.
@@ -14284,7 +15634,7 @@ test "git: marks stay glued to their lines while typing (instant shift, no refre
     try sess.send("A\rB\rC");
     // Wait for the typed C on its new content row, not the context row's C0.
     var waited: i32 = 0;
-    while (!rowContains(&grid, 4, "C")) {
+    while (!rowContains(&grid, 3, "C")) {
         const nn = try readAvailable(sess.pty.master, sess.out[sess.used..], 50);
         if (nn == 0) {
             waited += 50;
@@ -14598,6 +15948,797 @@ test "terminal: shell-integration OSC sequences never print vaxis logs" {
     // terminal session still alive (teardown path already covered above).
     try sess.send("\x1b");
     std.Io.sleep(io, .fromMilliseconds(250), .real) catch {};
+    const exit_code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+// ---- issue #18: persistent terminal sessions + framed PTY ----
+
+/// Parse `<key><digits>` from the current reconstructed frame. A typed shell
+/// command echoes its `printf` format (`<key>%s`) too, so the digit guard is
+/// what distinguishes the real output from the echo.
+fn termGridPid(grid: *Grid, key: []const u8) ?i64 {
+    var r: usize = 0;
+    while (r < grid.rows) : (r += 1) {
+        const text = grid.rowText(r);
+        const at = std.mem.indexOf(u8, text, key) orelse continue;
+        var i = at + key.len;
+        const start = i;
+        while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) {}
+        if (i == start) continue;
+        return std.fmt.parseInt(i64, text[start..i], 10) catch null;
+    }
+    return null;
+}
+
+fn termWaitPid(sess: *Session, grid: *Grid, key: []const u8, timeout_ms: i32) !i64 {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (termGridPid(grid, key)) |pid| return pid;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing terminal pid '{s}':\n", .{key});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+fn termGridHasValue(grid: *Grid, key: []const u8, value: []const u8) bool {
+    var r: usize = 0;
+    while (r < grid.rows) : (r += 1) {
+        const text = grid.rowText(r);
+        const at = std.mem.indexOf(u8, text, key) orelse continue;
+        const rest = text[at + key.len ..];
+        if (!std.mem.startsWith(u8, rest, value)) continue;
+        if (rest.len == value.len or rest[value.len] == ' ') return true;
+    }
+    return false;
+}
+
+fn termWaitValue(sess: *Session, grid: *Grid, key: []const u8, value: []const u8, timeout_ms: i32) !void {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (termGridHasValue(grid, key, value)) return;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing terminal value '{s}{s}':\n", .{ key, value });
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+const TermSize = struct { rows: u32, cols: u32 };
+
+/// `<key><rows> <cols>`: the `stty size` answer printed by the child. The
+/// echoed command line carries `<key>%s` and is rejected by the digit guard.
+fn termParseSize(grid: *Grid, key: []const u8) ?TermSize {
+    var r: usize = 0;
+    while (r < grid.rows) : (r += 1) {
+        const text = grid.rowText(r);
+        const at = std.mem.indexOf(u8, text, key) orelse continue;
+        var i = at + key.len;
+        const rows_start = i;
+        while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) {}
+        if (i == rows_start) continue;
+        const rows = std.fmt.parseInt(u32, text[rows_start..i], 10) catch continue;
+        if (i >= text.len or text[i] != ' ') continue;
+        while (i < text.len and text[i] == ' ') : (i += 1) {}
+        const cols_start = i;
+        while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) {}
+        if (i == cols_start) continue;
+        const cols = std.fmt.parseInt(u32, text[cols_start..i], 10) catch continue;
+        if (rows == 0 or cols == 0) continue;
+        return .{ .rows = rows, .cols = cols };
+    }
+    return null;
+}
+
+fn termWaitSize(sess: *Session, grid: *Grid, key: []const u8, timeout_ms: i32) !TermSize {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (termParseSize(grid, key)) |size| return size;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing terminal size '{s}':\n", .{key});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+fn termWaitBox(sess: *Session, grid: *Grid, timeout_ms: i32) !frame.Rect {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (frame.findBoxByTitle(grid, "oz terminal")) |box| return box;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing terminal frame 'oz terminal':\n", .{});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+const TermBoxKind = enum { floating, bottom, right };
+
+/// True when the drawn frame has the geometry of `kind` for this grid. Used
+/// to wait for a layout switch's redraw BEFORE typing into the child: a
+/// command executed in the old-size PTY would be erased by the resize's
+/// screen reset.
+fn termBoxIsKind(box: frame.Rect, kind: TermBoxKind, grid: *Grid) bool {
+    switch (kind) {
+        .floating => return box.width() < grid.cols and box.left > 0 and
+            box.top > 2 and box.bottom + 2 < grid.rows,
+        .bottom => return box.width() == grid.cols and box.bottom == grid.rows - 2,
+        .right => return box.width() < grid.cols and box.left > 0 and
+            box.left * 2 > grid.cols and box.bottom == grid.rows - 2,
+    }
+}
+
+fn termWaitLayout(sess: *Session, grid: *Grid, kind: TermBoxKind, timeout_ms: i32) !frame.Rect {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (frame.findBoxByTitle(grid, "oz terminal")) |box| {
+            if (termBoxIsKind(box, kind, grid)) return box;
+        }
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing '{s}' terminal frame:\n", .{@tagName(kind)});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+fn termWaitBoxInner(sess: *Session, grid: *Grid, want_w: usize, want_h: usize, timeout_ms: i32) !frame.Rect {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (frame.findBoxByTitle(grid, "oz terminal")) |box| {
+            if (box.width() - 2 == want_w and box.height() - 2 == want_h) return box;
+        }
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("missing {d}x{d}-inner terminal frame:\n", .{ want_w, want_h });
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+/// Focus is rendered as the border color: accent while the child owns the
+/// keys, quiet `win_sep` after Esc. Waiting on the FRAME (not a sleep) also
+/// separates a lone Esc from the next key, which the input parser would
+/// otherwise coalesce with the following ESC as Alt+Esc.
+fn termBorderIsFocused(grid: *Grid, box: frame.Rect, accent: u32) bool {
+    return grid.fg_buf[box.top * grid.cols + box.left] == accent;
+}
+
+fn termWaitFocus(sess: *Session, grid: *Grid, box: frame.Rect, accent: u32, want: bool, timeout_ms: i32) !void {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        if (termBorderIsFocused(grid, box, accent) == want) return;
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+        if (n == 0) continue;
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    std.debug.print("terminal frame focus never became {}\n", .{want});
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+/// First cell (row, col) where `needle` starts in the reconstructed frame.
+fn termFindText(grid: *Grid, needle: []const u8) ?struct { row: usize, col: usize } {
+    var r: usize = 0;
+    while (r < grid.rows) : (r += 1) {
+        const text = grid.rowText(r);
+        if (std.mem.indexOf(u8, text, needle)) |byte_at| {
+            // Convert the byte offset to a cell column; rows may contain
+            // multi-byte box glyphs, so byte and cell offsets differ.
+            var byte: usize = 0;
+            var c: usize = 0;
+            while (c < grid.cols and byte < byte_at) : (c += 1) {
+                const slot = grid.buf[(r * grid.cols + c) * 4 ..][0..4];
+                var k: usize = 0;
+                while (k < 4 and slot[k] != 0) : (k += 1) {}
+                byte += k;
+            }
+            return .{ .row = r, .col = c };
+        }
+    }
+    return null;
+}
+
+test "terminal: Alt+R hide/show reuses the shell session; layouts keep it; exit replaces it" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&dir_buf, "/tmp/oz_term18_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "reuse.txt", "terminal session fixture\n");
+    const path = try std.fmt.allocPrint(alloc, "{s}/reuse.txt", .{root});
+    defer alloc.free(path);
+
+    var mark_buf: [64]u8 = undefined;
+    const mark = try std.fmt.bufPrint(&mark_buf, "ozmark18_{d}", .{linux.getpid()});
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 80);
+    defer grid.deinit(alloc);
+    const accent = packRgb(0xE6, 0xC3, 0x84); // focused kanagawa-wave border
+
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "terminal session fixture", 5000);
+
+    // First session: identity (PID), exported environment and cwd.
+    try sess.send("\x1br");
+    _ = try termWaitLayout(&sess, &grid, .floating, 15000);
+    var export_buf: [96]u8 = undefined;
+    try sess.send(try std.fmt.bufPrint(&export_buf, "export OZ_TERM_MARK={s}\r", .{mark}));
+    try sess.send("printf 'OZPID1=%s\\n' \"$$\"\r");
+    const pid1 = try termWaitPid(&sess, &grid, "OZPID1=", 15000);
+    try sess.send("printf 'OZMARK1=%s\\n' \"$OZ_TERM_MARK\"\r");
+    try termWaitValue(&sess, &grid, "OZMARK1=", mark, 8000);
+    try sess.send("printf 'OZCWD1=%s\\n' \"$PWD\"\r");
+    try termWaitValue(&sess, &grid, "OZCWD1=", root, 8000);
+
+    // Alt+R hides the pane instead of destroying the session: the child must
+    // keep running and its rendered cells disappear from the frame.
+    try sess.send("\x1br");
+    try gridWaitGone(&sess, &grid, "OZPID1=", 8000);
+
+    // Showing it again reuses the SAME shell: PID, exported env and cwd all
+    // survive, which a destroy+respawn cannot fake.
+    try sess.send("\x1br");
+    _ = try termWaitLayout(&sess, &grid, .floating, 15000);
+    try sess.send("printf 'OZPID2=%s\\n' \"$$\"\r");
+    const pid2 = try termWaitPid(&sess, &grid, "OZPID2=", 15000);
+    try std.testing.expectEqual(pid1, pid2);
+    try sess.send("printf 'OZMARK2=%s\\n' \"$OZ_TERM_MARK\"\r");
+    try termWaitValue(&sess, &grid, "OZMARK2=", mark, 8000);
+    try sess.send("printf 'OZCWD2=%s\\n' \"$PWD\"\r");
+    try termWaitValue(&sess, &grid, "OZCWD2=", root, 8000);
+
+    // Layout switches only move the same session (bottom -> right -> float).
+    // Wait for the switched frame before typing: input sent into the OLD
+    // PTY size would be wiped by the resize's screen reset.
+    try sess.send("\x1bw");
+    _ = try termWaitLayout(&sess, &grid, .bottom, 15000);
+    try sess.send("printf 'OZPID3=%s\\n' \"$$\"\r");
+    try std.testing.expectEqual(pid1, try termWaitPid(&sess, &grid, "OZPID3=", 15000));
+    try sess.send("\x1be");
+    _ = try termWaitLayout(&sess, &grid, .right, 15000);
+    try sess.send("printf 'OZPID4=%s\\n' \"$$\"\r");
+    try std.testing.expectEqual(pid1, try termWaitPid(&sess, &grid, "OZPID4=", 15000));
+    try sess.send("\x1br");
+    const box5 = try termWaitLayout(&sess, &grid, .floating, 15000);
+    try sess.send("printf 'OZPID5=%s\\n' \"$$\"\r");
+    try std.testing.expectEqual(pid1, try termWaitPid(&sess, &grid, "OZPID5=", 15000));
+
+    // Esc dismisses the float. A single Alt+R restores the same shell.
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "oz terminal", 8000);
+    try gridWaitFor(&sess, &grid, "terminal session fixture", 5000);
+    try sess.send("\x1br");
+    try termWaitFocus(&sess, &grid, box5, accent, true, 8000);
+    try sess.send("printf 'OZPID6=%s\\n' \"$$\"\r");
+    try std.testing.expectEqual(pid1, try termWaitPid(&sess, &grid, "OZPID6=", 15000));
+    try sess.send("\x1br");
+    try gridWaitGone(&sess, &grid, "OZPID6=", 8000);
+    try sess.send("\x1br");
+    _ = try termWaitLayout(&sess, &grid, .floating, 15000);
+    try sess.send("printf 'OZPID7=%s\\n' \"$$\"\r");
+    try std.testing.expectEqual(pid1, try termWaitPid(&sess, &grid, "OZPID7=", 15000));
+
+    // Only an explicit child exit destroys the session; the next Alt+R starts
+    // a genuinely new shell (different PID, marker no longer exported).
+    try sess.send("exit\r");
+    try gridWaitFor(&sess, &grid, "terminal exited", 15000);
+    try sess.send("\x1br");
+    _ = try termWaitLayout(&sess, &grid, .floating, 15000);
+    try sess.send("printf 'OZPID8=%s\\n' \"$$\"\r");
+    const pid8 = try termWaitPid(&sess, &grid, "OZPID8=", 15000);
+    try std.testing.expect(pid8 != pid1);
+    try sess.send("printf 'OZMARK8=%s\\n' \"${OZ_TERM_MARK:-unset}\"\r");
+    try termWaitValue(&sess, &grid, "OZMARK8=", "unset", 8000);
+
+    // A hidden session must not block app shutdown.
+    try sess.send("\x1br");
+    try gridWaitGone(&sess, &grid, "OZPID8=", 8000);
+    const exit_code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+test "terminal: frame bounds the inner PTY across layouts at 80 and 40 columns" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&dir_buf, "/tmp/oz_termframe_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "frame.txt", "terminal frame fixture\n");
+    const path = try std.fmt.allocPrint(alloc, "{s}/frame.txt", .{root});
+    defer alloc.free(path);
+
+    const accent = packRgb(0xE6, 0xC3, 0x84); // kanagawa-wave win_sep_active
+
+    const Case = struct { cols: usize, key: []const u8, layout: []const u8, want_inner_w: usize, want_inner_h: usize };
+    const cases = [_]Case{
+        .{ .cols = 80, .key = "OZ_SIZE_1=", .layout = "\x1br", .want_inner_w = 62, .want_inner_h = 11 },
+        .{ .cols = 80, .key = "OZ_SIZE_2=", .layout = "\x1bw", .want_inner_w = 78, .want_inner_h = 6 },
+        .{ .cols = 80, .key = "OZ_SIZE_3=", .layout = "\x1be", .want_inner_w = 30, .want_inner_h = 21 },
+        .{ .cols = 40, .key = "OZ_SIZE_4=", .layout = "\x1br", .want_inner_w = 38, .want_inner_h = 11 },
+        .{ .cols = 40, .key = "OZ_SIZE_5=", .layout = "\x1bw", .want_inner_w = 38, .want_inner_h = 6 },
+        .{ .cols = 40, .key = "OZ_SIZE_6=", .layout = "\x1be", .want_inner_w = 28, .want_inner_h = 21 },
+    };
+
+    var by_cols = [_]?Session{ null, null };
+    var grids = [_]?Grid{ null, null };
+    defer {
+        for (&by_cols) |*s| {
+            if (s.*) |*ss| {
+                ss.close();
+                killPid(ss.pid);
+            }
+        }
+    }
+    defer {
+        for (&grids) |*g| {
+            if (g.*) |*gg| gg.deinit(alloc);
+        }
+    }
+
+    for (cases) |case| {
+        const slot: usize = if (case.cols == 80) 0 else 1;
+        if (by_cols[slot] == null) {
+            by_cols[slot] = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 24, @intCast(case.cols), root);
+            grids[slot] = try Grid.initSizedCols(alloc, 24, case.cols);
+        }
+        const sess = &by_cols[slot].?;
+        const grid = &grids[slot].?;
+        if (!grid.contains("NORMAL")) try gridWaitFor(sess, grid, "NORMAL", 8000);
+        try sess.send(case.layout);
+        // Wait for the switched frame BEFORE typing: the resize resets the
+        // terminal screens, so output produced at the old size would vanish.
+        _ = try termWaitBoxInner(sess, grid, case.want_inner_w, case.want_inner_h, 15000);
+        // `printf 'OZ_SIZE_N=%s\n' "$(stty size)"` — the echoed literal keeps
+        // the percent placeholder, so termParseSize only accepts real output.
+        var cmd_buf: [96]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&cmd_buf, "printf '{s}%s\\n' \"$(stty size)\"\r", .{case.key});
+        try sess.send(cmd);
+        const size = try termWaitSize(sess, grid, case.key, 15000);
+        const box = try termWaitBoxInner(sess, grid, case.want_inner_w, case.want_inner_h, 15000);
+
+        // The drawn frame is the authority: its border must be themed and
+        // its interior must be exactly the PTY size (the border never covers
+        // child content, and the PTY was resized to the inner rect).
+        try frame.expectBorderBox(grid, box, accent);
+        const inner_w = box.width() - 2;
+        const inner_h = box.height() - 2;
+        try std.testing.expectEqual(@as(usize, case.want_inner_w), inner_w);
+        try std.testing.expectEqual(@as(usize, case.want_inner_h), inner_h);
+        try std.testing.expectEqual(inner_h, @as(usize, size.rows));
+        try std.testing.expectEqual(inner_w, @as(usize, size.cols));
+
+        // The reported size text must itself sit strictly inside the border.
+        const at = termFindText(grid, case.key) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(at.row > box.top and at.row < box.bottom);
+        try std.testing.expect(at.col > box.left and at.col < box.right);
+    }
+
+    // Hide each pane with its CURRENT layout key (both ended on the right
+    // strip); Alt+R would move them back to the float, not hide.
+    try by_cols[0].?.send("\x1be");
+    try gridWaitGone(&by_cols[0].?, &grids[0].?, "OZ_SIZE_3=", 8000);
+    try by_cols[1].?.send("\x1be");
+    try gridWaitGone(&by_cols[1].?, &grids[1].?, "OZ_SIZE_6=", 8000);
+    const exit80 = try by_cols[0].?.commandAndWaitExit(":q!\r");
+    const exit40 = try by_cols[1].?.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit80);
+    try std.testing.expectEqual(@as(u32, 0), exit40);
+}
+
+test "terminal: wide Markdown and shell output leave both float edges intact" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const words = "中文日志文件边界测试中文日志文件边界测试";
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    for (0..20) |_| try content.appendSlice(alloc, "- " ++ words ++ "\n1. " ++ words ++ "\n");
+    try writeTestFile(io, root, "wide.md", content.items);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "wide.md" }, &.{"SHELL=/bin/sh"}, 30, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    for ([_]u16{ 80, 100, 106, 120 }, 0..) |cols, i| {
+        var grid = try Grid.initSizedCols(alloc, 30, cols);
+        defer grid.deinit(alloc);
+        if (i != 0) {
+            const size = Winsize{ .ws_row = 30, .ws_col = cols, .ws_xpixel = cols * 10, .ws_ypixel = 600 };
+            _ = linux.ioctl(sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+        } else {
+            try gridWaitFor(&sess, &grid, "中文", 8000);
+            try sess.send("\x1br");
+        }
+        const width = cols * 8 / 10;
+        const box = try termWaitLayout(&sess, &grid, .floating, 10000);
+        try std.testing.expectEqual(@as(usize, width), box.width());
+        // Place a CJK glyph at the last PTY column. It may wrap, or be
+        // clipped by the child, but must never displace the outer rule.
+        var buf: [100]u8 = undefined;
+        try sess.send(try std.fmt.bufPrint(&buf, "printf '\\033[2;{d}H界\\nOK_%s\\n' {d}\r", .{ width - 2, cols }));
+        var marker: [16]u8 = undefined;
+        try gridWaitFor(&sess, &grid, try std.fmt.bufPrint(&marker, "OK_{d}", .{cols}), 8000);
+        try gridSettle(&sess, &grid, 80, 1500);
+        try frame.expectBorderBox(&grid, box, null);
+        const bg = frame.cellBg(&grid, box.top, box.right);
+        try std.testing.expect(bg != 0);
+        for (box.top..box.bottom + 1) |row| {
+            try std.testing.expectEqual(bg, frame.cellBg(&grid, row, box.left));
+            try std.testing.expectEqual(bg, frame.cellBg(&grid, row, box.right));
+        }
+        if (i == 3) {
+            try termClickEditor(&sess, &grid);
+            try sess.send("ggjjjjjjjjllllllllllll");
+            try gridWaitFor(&sess, &grid, "9/41", 5000);
+            try gridSettle(&sess, &grid, 100, 1500);
+            const shown = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25h") orelse 0;
+            const hidden = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25l") orelse 0;
+            if (shown >= hidden) {
+                grid.dump();
+                std.debug.print("cursor {d},{d}, float {any}, hide/show {d}/{d}\n", .{ grid.row, grid.col, box, hidden, shown });
+                return error.TestUnexpectedResult;
+            }
+            try sess.send("\x1br");
+            try termWaitFocus(&sess, &grid, box, packRgb(0xE6, 0xC3, 0x84), true, 5000);
+            try sess.send("\x1b");
+            try gridWaitGone(&sess, &grid, "oz terminal", 5000);
+            try gridWaitRowContains(&sess, &grid, box.top + 1, "中文", 5000);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+}
+
+// ---- issue #19: terminal scrollback / mouse-wheel history viewport ----
+
+/// Copy a reconstructed grid row into `out` (Grid.rowText reuses one scratch
+/// buffer, so baselines must be copied before the next read).
+fn termCopyRow(grid: *Grid, row: usize, out: []u8) []const u8 {
+    const text = grid.rowText(row);
+    const n = @min(text.len, out.len);
+    @memcpy(out[0..n], text[0..n]);
+    return out[0..n];
+}
+
+fn termRowIs(grid: *Grid, row: usize, before: []const u8) bool {
+    return std.mem.eql(u8, grid.rowText(row), before);
+}
+
+/// The embedded session is spawned at 24x80 and only resized to the floating
+/// rect on the app's first draw. That resize re-initializes the screen and
+/// drops the local history, so child output produced before it can be wiped
+/// between the child writing it and the app's first float draw. Wait until
+/// the child observes a winsize other than the spawn size and only then emit
+/// the fixture output: TERM_READY is produced after that point, so seeing it
+/// proves the resize happened and that a post-resize frame was rendered.
+/// (Without this the scrollback fixture can be cleared before the test looks
+/// at it; the shell also records its final size in $FLOAT.)
+fn termAwaitFloatLayout(sess: *Session, grid: *Grid) !void {
+    try sess.send("while [ \"$(stty size)\" = '24 80' ]; do sleep 0.05; done; FLOAT=$(stty size); printf 'TERM_%s\\n' READY\r");
+    try gridWaitFor(sess, grid, "TERM_READY", 10000);
+}
+
+/// Fill a file with `count` numbered lines ("EDIT_<n>") and return it via the
+/// caller's ArrayList.
+fn termClickEditor(sess: *Session, grid: *Grid) !void {
+    const box = try termWaitBox(sess, grid, 5000);
+    // Row 1 is above the float in the new workspace. Row 3 now belongs to
+    // its inner PTY and must not be used as an editor-focus acknowledgement.
+    try std.testing.expect(box.top > 1);
+    try mouseClickAt(sess, 10, 1);
+    try termWaitFocus(sess, grid, box, packRgb(0xE6, 0xC3, 0x84), false, 5000);
+}
+
+fn termWriteNumberedFixture(io: Io, alloc: std.mem.Allocator, dir: []const u8, name: []const u8, count: usize) !void {
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(alloc);
+    var n: usize = 1;
+    var line_buf: [64]u8 = undefined;
+    while (n <= count) : (n += 1) {
+        try text.appendSlice(alloc, try std.fmt.bufPrint(&line_buf, "EDIT_LINE_{d}\n", .{n}));
+    }
+    try writeTestFile(io, dir, name, text.items);
+}
+
+test "terminal: wheel and Shift+PageUp/Down scroll history without moving the editor" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&dir_buf, "/tmp/oz_termscroll_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try termWriteNumberedFixture(io, alloc, root, "scroll.txt", 60);
+    const path = try std.fmt.allocPrint(alloc, "{s}/scroll.txt", .{root});
+    defer alloc.free(path);
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 80);
+    defer grid.deinit(alloc);
+
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "EDIT_LINE_1", 5000);
+    try sess.send(":50\r");
+    try gridWaitPosition(&sess, &grid, 50, 0, 8000);
+
+    try sess.send("\x1br");
+    try termAwaitFloatLayout(&sess, &grid);
+    try sess.send("i=0; while [ $i -lt 100 ]; do printf 'HIST_%03d\\n' \"$i\"; i=$((i+1)); done\r");
+    try gridWaitFor(&sess, &grid, "HIST_099", 20000);
+    // Keep this independent of #18 reserving two rows for the terminal frame.
+    try std.testing.expect(grid.contains("HIST_098"));
+
+    // Baseline AFTER the terminal owns focus: the status bar legitimately
+    // drops its split separator for terminal focus, and scrolling must not
+    // change it further.
+    var base_row2: [512]u8 = undefined;
+    var base_status: [512]u8 = undefined;
+    const row2 = termCopyRow(&grid, 2, &base_row2);
+    const status = termCopyRow(&grid, 23, &base_status);
+
+    // Wheel up over the terminal shows older output; the editor rows and the
+    // status line must not move.
+    var k: usize = 0;
+    while (k < 3) : (k += 1) try mouseWheelAt(&sess, 20, 10, -1);
+    try gridWaitFor(&sess, &grid, "HIST_085", 8000);
+    try std.testing.expect(!grid.contains("HIST_099"));
+    try std.testing.expect(termRowIs(&grid, 2, row2));
+    if (!termRowIs(&grid, 23, status)) {
+        std.debug.print("status before=[{s}] after=[{s}]\n", .{ status, grid.rowText(23) });
+    }
+    try std.testing.expect(termRowIs(&grid, 23, status));
+
+    // Wheel down returns to the bottom and resumes follow/cursor.
+    k = 0;
+    while (k < 3) : (k += 1) try mouseWheelAt(&sess, 20, 10, 1);
+    try gridWaitFor(&sess, &grid, "HIST_099", 8000);
+
+    // Shift+PageUp/Down are local terminal shortcuts even while the child
+    // owns the keyboard (they must not be forwarded as shell input).
+    try sess.send("\x1b[5;2~");
+    try gridWaitFor(&sess, &grid, "HIST_085", 8000);
+    try std.testing.expect(!grid.contains("HIST_099"));
+    try std.testing.expect(termRowIs(&grid, 2, row2));
+    try std.testing.expect(termRowIs(&grid, 23, status));
+    try sess.send("\x1b[6;2~");
+    try gridWaitFor(&sess, &grid, "HIST_099", 8000);
+
+    // A click outside the terminal returns focus to the editor (deterministic
+    // frame sync without a sleep); "gg" then proves editor input is active.
+    try termClickEditor(&sess, &grid);
+    try sess.send("gg");
+    try gridWaitPosition(&sess, &grid, 1, 0, 8000);
+
+    var base2_row2: [512]u8 = undefined;
+    var base2_status: [512]u8 = undefined;
+    const row2_b = termCopyRow(&grid, 2, &base2_row2);
+    const status_b = termCopyRow(&grid, 23, &base2_status);
+
+    // Pointer-over-terminal scrolling works without keyboard focus too, and
+    // still must never scroll the background editor.
+    k = 0;
+    while (k < 3) : (k += 1) try mouseWheelAt(&sess, 20, 10, -1);
+    try gridWaitFor(&sess, &grid, "HIST_085", 8000);
+    try std.testing.expect(!grid.contains("HIST_099"));
+    try std.testing.expect(termRowIs(&grid, 2, row2_b));
+    try std.testing.expect(termRowIs(&grid, 23, status_b));
+    k = 0;
+    while (k < 3) : (k += 1) try mouseWheelAt(&sess, 20, 10, 1);
+    try gridWaitFor(&sess, &grid, "HIST_099", 8000);
+
+    const exit_code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+
+    // Scrolling history must not have touched the file bytes.
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer f.close(io);
+    const size = (try f.stat(io)).size;
+    const buf = try alloc.alloc(u8, @intCast(size));
+    defer alloc.free(buf);
+    _ = try f.readPositionalAll(io, buf, 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf, "EDIT_LINE_1\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf, "EDIT_LINE_60\n"));
+}
+
+test "terminal: history across alt-screen, mouse reporting, clear and resize" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&dir_buf, "/tmp/oz_terraces_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try termWriteNumberedFixture(io, alloc, root, "races.txt", 60);
+    const path = try std.fmt.allocPrint(alloc, "{s}/races.txt", .{root});
+    defer alloc.free(path);
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 80);
+    defer grid.deinit(alloc);
+
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "EDIT_LINE_1", 5000);
+
+    try sess.send("\x1br");
+    try termAwaitFloatLayout(&sess, &grid);
+    try sess.send("i=0; while [ $i -lt 60 ]; do printf 'HIST_%03d\\n' \"$i\"; i=$((i+1)); done\r");
+    try gridWaitFor(&sess, &grid, "HIST_059", 20000);
+
+    var base_row2: [512]u8 = undefined;
+    var base_status: [512]u8 = undefined;
+    const row2 = termCopyRow(&grid, 2, &base_row2);
+    const status = termCopyRow(&grid, 23, &base_status);
+    try sess.send("\x1b[5;2~");
+    try gridWaitFor(&sess, &grid, "HIST_045", 8000);
+    try sess.send("\x1b[6;2~");
+    try gridWaitFor(&sess, &grid, "HIST_059", 8000);
+
+    // Alternate screen + program mouse reporting: the child owns the screen.
+    // Wheel/page keys must not reveal primary scrollback or leak to the
+    // editor; ALT_MARK survives every scroll attempt.
+    try sess.send("printf '\\033[?1049h'; printf 'ALT_MARK\\n'; printf '\\033[?1000h\\033[?1006h'\r");
+    try gridWaitFor(&sess, &grid, "ALT_MARK", 8000);
+    var k: usize = 0;
+    while (k < 3) : (k += 1) try mouseWheelAt(&sess, 20, 10, -1);
+    try sess.send("\x1b[5;2~");
+    try gridSettle(&sess, &grid, 150, 3000);
+    try std.testing.expect(grid.contains("ALT_MARK"));
+    try std.testing.expect(!grid.contains("HIST_0"));
+    try std.testing.expect(termRowIs(&grid, 23, status));
+
+    // Leaving the alternate screen restores the primary scrollback.
+    try sess.send("printf '\\033[?1000l\\033[?1006l'; printf '\\033[?1049l'\r");
+    try gridWaitFor(&sess, &grid, "HIST_059", 8000);
+    try sess.send("\x1b[5;2~");
+    try gridWaitFor(&sess, &grid, "HIST_045", 8000);
+    try sess.send("\x1b[6;2~");
+
+    // ED2 clears the visible screen but keeps saved lines...
+    try sess.send("printf '\\033[2J\\033[H'\r");
+    try gridSettle(&sess, &grid, 150, 3000);
+    try sess.send("\x1b[5;2~");
+    try gridWaitFor(&sess, &grid, "HIST_045", 8000);
+    try sess.send("\x1b[6;2~");
+    try gridSettle(&sess, &grid, 150, 3000);
+
+    // ...ED3 (erase saved lines) clears the scrollback itself.
+    try sess.send("printf '\\033[3J'\r");
+    try gridSettle(&sess, &grid, 150, 3000);
+    try sess.send("\x1b[5;2~");
+    try gridSettle(&sess, &grid, 150, 3000);
+    try std.testing.expect(!grid.contains("HIST_045"));
+
+    // A resize (layout switch) resets the width-dependent saved rows; a
+    // scroll attempt afterwards must not resurrect them.
+    try sess.send("i=0; while [ $i -lt 30 ]; do printf 'HIST2_%03d\\n' \"$i\"; i=$((i+1)); done\r");
+    try gridWaitFor(&sess, &grid, "HIST2_029", 20000);
+    try sess.send("\x1b[5;2~");
+    try gridWaitFor(&sess, &grid, "HIST2_015", 8000);
+    try sess.send("\x1bw");
+    // The layout switch resizes the pty (floating 12x64 -> bottom 8x80) and
+    // that resize clears the child screen and the local history. A fixed
+    // sleep is not a barrier (the switch's draw can land after it under
+    // load), so wait until the child observes a winsize distinct from the
+    // floating one before printing the marker: RESIZED_MARK then cannot be
+    // wiped by a later draw.
+    try sess.send("while [ \"$(stty size)\" = \"$FLOAT\" ]; do sleep 0.05; done; printf 'RESIZED_MARK\\n'\r");
+    try gridWaitFor(&sess, &grid, "RESIZED_MARK", 10000);
+    try sess.send("\x1b[5;2~");
+    try gridSettle(&sess, &grid, 150, 3000);
+    try std.testing.expect(!grid.contains("HIST2_015"));
+    try std.testing.expect(!grid.contains("HIST2_029"));
+
+    try mouseClickAt(&sess, 10, 3);
+    try sess.send("gg");
+    try gridWaitPosition(&sess, &grid, 1, 0, 8000);
+    const exit_code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+    try std.testing.expect(termRowIs(&grid, 2, row2));
+}
+
+test "terminal: scrollback is bounded and preserves CJK, emoji and ANSI colors" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var dir_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&dir_buf, "/tmp/oz_termbound_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try termWriteNumberedFixture(io, alloc, root, "bound.txt", 60);
+    const path = try std.fmt.allocPrint(alloc, "{s}/bound.txt", .{root});
+    defer alloc.free(path);
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 80);
+    defer grid.deinit(alloc);
+
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "EDIT_LINE_1", 5000);
+
+    try sess.send("\x1br");
+    try termAwaitFloatLayout(&sess, &grid);
+    // 600 numbered lines, then one true-color CJK+emoji line, then 20 more
+    // lines so the wide/colored line is only reachable through scrollback.
+    try sess.send("i=0; while [ $i -lt 600 ]; do printf 'HIST_%03d\\n' \"$i\"; i=$((i+1)); done\r");
+    try gridWaitFor(&sess, &grid, "HIST_599", 30000);
+    try sess.send("printf '\\033[38;2;18;52;86m第三行 😀\\033[0m\\n'\r");
+    try gridWaitFor(&sess, &grid, "第三行", 8000);
+    try sess.send("i=600; while [ $i -lt 620 ]; do printf 'HIST_%03d\\n' \"$i\"; i=$((i+1)); done\r");
+    try gridWaitFor(&sess, &grid, "HIST_619", 20000);
+
+    var base_row2: [512]u8 = undefined;
+    var base_status: [512]u8 = undefined;
+    const row2 = termCopyRow(&grid, 2, &base_row2);
+    const status = termCopyRow(&grid, 23, &base_status);
+
+    // Walk the wheel up until the saved colored line enters the viewport; the
+    // cell style and the wide glyphs must have survived the history copy.
+    // (Shell prompt/command-echo lines also scroll, so the exact offset is
+    // environment-dependent; one wheel event is 3 rows and each step waits
+    // for its frame.)
+    var k: usize = 0;
+    while (!grid.contains("第三行") and k < 60) : (k += 1) {
+        try mouseWheelAt(&sess, 20, 10, -1);
+        try gridSettle(&sess, &grid, 40, 1500);
+    }
+    try gridWaitFor(&sess, &grid, "第三行", 4000);
+    try std.testing.expect(grid.contains("😀"));
+    try std.testing.expect(grid.containsFg("第三行", packRgb(0x12, 0x34, 0x56)));
+    try std.testing.expect(termRowIs(&grid, 2, row2));
+    try std.testing.expect(termRowIs(&grid, 23, status));
+
+    // Scroll to the oldest retained row. The ring caps at 500 rows: the
+    // viewport lands on HIST_1xx lines, never the original HIST_0xx rows
+    // (which an unbounded history would still show at the top).
+    var page_up: [6 * 80]u8 = undefined;
+    var off: usize = 0;
+    while (off + 6 <= page_up.len) : (off += 6) @memcpy(page_up[off .. off + 6], "\x1b[5;2~");
+    try sess.send(page_up[0..off]);
+    try gridWaitFor(&sess, &grid, "HIST_1", 12000);
+    try gridSettle(&sess, &grid, 200, 4000);
+    try std.testing.expect(!grid.contains("HIST_0"));
+    try std.testing.expect(!grid.contains("HIST_100"));
+    try std.testing.expect(!grid.contains("第三行"));
+
+    try termClickEditor(&sess, &grid);
+    try sess.send("gg");
+    try gridWaitPosition(&sess, &grid, 1, 0, 8000);
     const exit_code = try sess.commandAndWaitExit(":q!\r");
     try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
@@ -15260,6 +17401,52 @@ test "dashboard: opening the first file replaces the [No Name] scratch buffer" {
     try wsQuit(&sess, &grid);
 }
 
+test "dashboard: searches home at startup and in a new workspace" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/nested/deeper");
+    try tmp.dir.createDirPath(io, "launch");
+    for ([_][]const u8{ "home/home-first.txt", "home/nested/deeper/home-deep.txt", "launch/project-only.txt" }, [_][]const u8{ "HOME FIRST", "HOME DEEP", "PROJECT ONLY" }) |path, data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = data });
+    }
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+    const launch = try tmp.dir.realPathFileAlloc(io, "launch", a);
+    defer a.free(launch);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, &.{env}, 24, 90, launch);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 90);
+    defer grid.deinit(a);
+
+    try gridWaitFor(&sess, &grid, "终端文本编辑器", 5000);
+    try sess.send("f");
+    try gridWaitFor(&sess, &grid, "home-first.txt", 5000);
+    try std.testing.expect(!grid.contains("home-deep.txt"));
+    try std.testing.expect(!grid.contains("project-only.txt"));
+    try sess.send("home-deep");
+    try gridWaitFor(&sess, &grid, "nested/deeper/home-deep.txt", 5000);
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "HOME DEEP", 5000);
+    try sess.send(" sfhome-first");
+    try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+    try std.testing.expect(!grid.contains("home-first.txt"));
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "╭ Files ", 5000);
+
+    try sess.send(" \tn");
+    try gridWaitFor(&sess, &grid, "终端文本编辑器", 5000);
+    try sess.send("fhome-first");
+    try gridWaitFor(&sess, &grid, "home-first.txt", 5000);
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "HOME FIRST", 5000);
+    try wsQuit(&sess, &grid);
+}
+
 test "dashboard: snacks-style layout and menu keys" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -15297,6 +17484,157 @@ test "dashboard: snacks-style layout and menu keys" {
     try sess.send("q");
     const code = try sess.commandAndWaitExit("");
     try std.testing.expectEqual(@as(u32, 0), code);
+}
+
+test "picker permissions: Dashboard f skips denied subtrees and opens readable siblings" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 40, 120 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+        defer dir.close(io);
+        try dir.createDirPath(io, "nested/locked");
+        try writeTestFile(io, root, "good.txt", "PICKER_READABLE_SIBLING\n");
+        try writeTestFile(io, root, "nested/leaf.txt", "PICKER_NESTED_SIBLING\n");
+        try writeTestFile(io, root, "nested/locked/secret.txt", "MUST_NOT_BE_LISTED\n");
+        var denied = try dir.openDir(io, "nested/locked", .{ .iterate = true });
+        defer denied.close(io);
+        try denied.setPermissions(io, std.Io.File.Permissions.fromMode(if (cols == 40) 0 else 0o111));
+        defer denied.setPermissions(io, std.Io.File.Permissions.fromMode(0o700)) catch {};
+        // Prove the fixture really denies directory reads; a privileged
+        // environment must not silently turn this into a happy-path test.
+        try std.testing.expectError(error.AccessDenied, dir.openDir(io, "nested/locked", .{ .iterate = true }));
+        try dir.symLink(io, ".", "loop", .{ .is_directory = true });
+
+        // Exercise both a readable HOME and fallback when HOME is missing.
+        const home = try std.fmt.allocPrint(alloc, "HOME={s}{s}", .{ root, if (cols == 40) "" else "/missing" });
+        defer alloc.free(home);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, &.{home}, 24, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 24, cols);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "Find File", 5000);
+        try sess.send("f");
+        try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+        try gridWaitFor(&sess, &grid, "good.txt", 3000);
+        try std.testing.expect(grid.contains("nested/leaf.txt"));
+        try std.testing.expect(!grid.contains("secret.txt"));
+        try sess.send("leaf");
+        try gridSettle(&sess, &grid, 100, 2000);
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "PICKER_NESTED_SIBLING", 5000);
+        try sess.send("A!\x03");
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try dir.readFileAlloc(io, "nested/leaf.txt", alloc, .limited(1024));
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("PICKER_NESTED_SIBLING!\n", saved);
+    }
+}
+
+test "picker permissions: denied root reports on Dashboard and retries after permissions return" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "retry.txt", "PICKER_RETRY_CONTENT\n");
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    defer dir.setPermissions(io, std.Io.File.Permissions.fromMode(0o700)) catch {};
+    const home = try std.fmt.allocPrint(alloc, "HOME={s}", .{root});
+    defer alloc.free(home);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, &.{home}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "Find File", 5000);
+    try dir.setPermissions(io, std.Io.File.Permissions.fromMode(0));
+    try std.testing.expectError(error.AccessDenied, std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }));
+    try sess.send("f");
+    try gridWaitFor(&sess, &grid, "cannot search files", 5000);
+    try std.testing.expect(grid.contains("AccessDenied"));
+    try std.testing.expect(grid.contains("Find File"));
+    try std.testing.expect(!grid.contains("╭ Files "));
+    try dir.setPermissions(io, std.Io.File.Permissions.fromMode(0o700));
+    try sess.send("f");
+    try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+    try gridWaitFor(&sess, &grid, "retry.txt", 3000);
+    try std.testing.expect(!grid.contains("cannot search files"));
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "PICKER_RETRY_CONTENT", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+}
+
+test "picker permissions: failed root change keeps cached paths bound to their workspace" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    try dir.createDirPath(io, "first");
+    try dir.createDirPath(io, "second");
+    try writeTestFile(io, root, "first/only_a.txt", "PICKER_FIRST_WORKSPACE\n");
+    try writeTestFile(io, root, "second/only_b.txt", "PICKER_SECOND_WORKSPACE\n");
+    var second = try dir.openDir(io, "second", .{ .iterate = true });
+    defer second.close(io);
+    defer second.setPermissions(io, std.Io.File.Permissions.fromMode(0o700)) catch {};
+    const first_root = try std.fmt.allocPrint(alloc, "{s}/first", .{root});
+    defer alloc.free(first_root);
+    const second_command = try std.fmt.allocPrint(alloc, ":e {s}/second/only_b.txt\r", .{root});
+    defer alloc.free(second_command);
+    // CLI startup intentionally searches cwd, not the argument's parent.
+    var sess = try Session.spawnCwd(io, &.{ oz_exe_path, "only_a.txt" }, first_root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "PICKER_FIRST_WORKSPACE", 5000);
+    // Prepare both workspace roots before filling the shared picker cache.
+    // Re-selecting an existing buffer does not change a workspace's root.
+    try sess.send(" \tn");
+    try gridWaitFor(&sess, &grid, "Find File", 5000);
+    try sess.send(second_command);
+    try gridWaitFor(&sess, &grid, "PICKER_SECOND_WORKSPACE", 5000);
+    try sess.send(" \t[");
+    try gridWaitFor(&sess, &grid, "PICKER_FIRST_WORKSPACE", 5000);
+    try sess.send(" sf");
+    try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+    try gridWaitFor(&sess, &grid, "only_a.txt", 3000);
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "╭ Files ", 3000);
+    try sess.send(" \t]");
+    try gridWaitFor(&sess, &grid, "PICKER_SECOND_WORKSPACE", 5000);
+    try second.setPermissions(io, std.Io.File.Permissions.fromMode(0));
+    try sess.send(" sf");
+    try gridWaitFor(&sess, &grid, "cannot search files", 5000);
+    try std.testing.expect(!grid.contains("╭ Files "));
+    try std.testing.expect(grid.contains("PICKER_SECOND_WORKSPACE"));
+    try second.setPermissions(io, std.Io.File.Permissions.fromMode(0o700));
+    try sess.send(" sf");
+    try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+    try gridWaitFor(&sess, &grid, "only_b.txt", 3000);
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "╭ Files ", 3000);
+    try sess.send(" \t[");
+    try gridWaitFor(&sess, &grid, "PICKER_FIRST_WORKSPACE", 5000);
+    try sess.send(" sf");
+    try gridWaitFor(&sess, &grid, "╭ Files ", 5000);
+    try sess.send("only_b");
+    try gridSettle(&sess, &grid, 100, 2000);
+    try sess.send("\r"); // no match must not open a cached path from second
+    try gridSettle(&sess, &grid, 100, 2000);
+    if (!grid.contains("╭ Files ")) grid.dump();
+    try std.testing.expect(grid.contains("╭ Files "));
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "╭ Files ", 3000);
+    try std.testing.expect(grid.contains("PICKER_FIRST_WORKSPACE"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
 }
 
 test "popup geometry: hover/completion borders align; markdown rendered" {
@@ -15471,20 +17809,16 @@ fn absFileText(io: Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 /// Navigator geometry, derived from the same pure model the renderer uses.
-/// A single-window frame starts the navigator at contentTop()=2; full/peek
-/// mode spends four rows on the brand border, workspace line, tabs and rule,
-/// so tabs sit on row 4 and content starts on row 6.
+/// The auxiliary navigator owns one mode strip at row zero; source panes
+/// reserve their own headers rather than pushing the whole workspace down.
 fn navTabsRow() usize {
-    return 2 + nav_model.full_header_rows - 2;
+    return 0;
 }
-
 fn navBodyRow() usize {
-    return 2 + nav_model.full_header_rows;
+    return nav_model.full_header_rows;
 }
-
-/// Compact rail: OZ at contentTop, a rule, then two rows per icon button.
 fn navCompactTabRow(i: usize) usize {
-    return 2 + nav_model.compact_first_tab_row + i * nav_model.compact_tab_rows;
+    return nav_model.compact_first_tab_row + i * nav_model.compact_tab_rows;
 }
 
 /// Column of the first cell (the icon) of the named full/peek tab. The label
@@ -15655,13 +17989,11 @@ fn aiStatusBg() u32 {
 /// Workbox header row for a given terminal height: the row that names the
 /// active thread (the thread rail above it also lists names, so tests that
 /// assert attachment must look at THIS row).
-fn aiWorkboxHeaderRow(rows: usize) usize {
-    // One global status row; the remaining rail rows follow ws.metrics.
-    const rail_rows = rows - 1;
-    var thread_rows = (rail_rows -| 5) / 3;
-    thread_rows = @min(@max(thread_rows, 3), 8) - 1;
-    thread_rows = @max(thread_rows, 3);
-    return 2 + thread_rows + 1;
+fn aiWorkboxHeaderRow(grid: *Grid) usize {
+    for (0..grid.rows - 1) |r| {
+        if (rowContains(grid, r, "thread ") and rowContains(grid, r, " · ")) return r;
+    }
+    return 0; // the caller's title assertion diagnoses a missing header
 }
 
 /// Workbox tab strip: content starts after the left border + one padding
@@ -15807,7 +18139,7 @@ test "ai workspace: 120-col docked rail keeps editor+filetree, streams, focus re
     try std.testing.expect(aiFindCell(&grid, "const answer = 42") != null);
     const content_cell = aiFindCell(&grid, "const answer = 42").?;
     try std.testing.expect(content_cell.col < rail_col);
-    try std.testing.expect(grid.contains("╭─ OZ"));
+    try std.testing.expect(grid.contains("Files"));
     // Re-enter the rail from the file tree (Ctrl+w a) and attach to the
     // prompt with Enter. This is the editor -> rail re-entry path.
     try sess.send("\x17a");
@@ -15841,9 +18173,7 @@ test "ai workspace: 120-col docked rail keeps editor+filetree, streams, focus re
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, rail_col, false, 3000);
     try std.testing.expect(aiCellText(&grid, 5, rail_col).len > 0);
-    // The file tree still has App focus after leaving the rail; Ctrl+w l
-    // hands the keyboard back to the buffer.
-    try sess.send("\x17l");
+    // Opening the Agent hid the Navigator. Esc already returned to the buffer.
     try sess.send("i");
     try sess.send("zz");
     try sess.send("\x1b");
@@ -15985,22 +18315,22 @@ test "ui chrome: 120x30 rail header, rules, tabs and status boundary" {
     // Navigator: OZ brand border + workspace line + icon tabs with real
     // counts, separator cells and a filled active tab.
     try sess.send(" e");
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
     try gridWaitFor(&sess, &grid, "Files", 5000);
-    try std.testing.expect(aiRowContains(&grid, navTabsRow() - 1, "main"));
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try std.testing.expect(aiRowContains(&grid, grid.rows - 1, "[main]"));
     const files_col = navTabStart(&grid, "Files") orelse return error.TestUnexpectedResult;
     const notes_col = navTabStart(&grid, "Notes") orelse return error.TestUnexpectedResult;
     const agents_col = navTabStart(&grid, "Agents") orelse return error.TestUnexpectedResult;
     try std.testing.expect(aiRowContains(&grid, navTabsRow(), "Files"));
     try std.testing.expect(aiRowContains(&grid, navTabsRow(), "Notes"));
     try std.testing.expect(aiRowContains(&grid, navTabsRow(), "Agents"));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), notes_col - 1));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), agents_col - 1));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navTabsRow(), notes_col - 1));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navTabsRow(), agents_col - 1));
     try std.testing.expectEqual(navSelectedBg(), aiCellBg(&grid, navTabsRow(), files_col));
     try std.testing.expectEqual(navEditorBg(), aiCellBg(&grid, navTabsRow(), notes_col));
     // Active-tab underline and the frame around the first content row.
     try frame.expectCellUl(&grid, navTabsRow(), files_col, packRgb(0x7E, 0x9C, 0xD8));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 0));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navBodyRow(), 0));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 29));
 
     // Rail: AGENTS header band, readable count, active thread marker.
@@ -16012,20 +18342,19 @@ test "ui chrome: 120x30 rail header, rules, tabs and status boundary" {
     try std.testing.expectEqual(aiStatusBg(), aiCellBg(&grid, 0, rail_col));
     try std.testing.expectEqual(aiStatusBg(), aiCellBg(&grid, 0, 119));
     try std.testing.expect(aiRowContains(&grid, 0, "AGENTS  1"));
-    try std.testing.expect(aiRowContains(&grid, 2, "> thread 1"));
-    try std.testing.expect(aiRowContains(&grid, 1, "main"));
+    try std.testing.expect(aiRowContains(&grid, 2, "thread 1 · idle"));
+    try std.testing.expect(!grid.contains("Files"));
     // Blank gutters: one column between the navigator box and editor text,
     // one between the editor's last text cell and the rail border.
-    try std.testing.expect(aiCellBlank(&grid, 1, 30));
-    try std.testing.expect(!aiCellBlank(&grid, 1, 31));
+    try std.testing.expect(aiFindCell(&grid, "CHROME_MARKER").?.col < 10);
     try std.testing.expect(!aiCellBlank(&grid, 1, 80));
     try std.testing.expect(aiCellBlank(&grid, 1, 81));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, 1, 82));
 
     // Quiet band transitions preserve the border without full-width rules.
-    const divider_row = aiWorkboxHeaderRow(30) - 1;
+    const divider_row = aiWorkboxHeaderRow(&grid) - 1;
     try std.testing.expectEqualStrings("│", aiCellText(&grid, divider_row, rail_col));
-    const tabs_row = aiTabsRow(30);
+    var tabs_row = aiTabsRow(&grid);
     try std.testing.expect(aiRowContains(&grid, tabs_row, ">chat  changes 0  tools  terminal"));
     const content_col = aiTabsContentCol(rail_col);
     // Active chat tab: bold `fg` text on the muted selection surface with
@@ -16035,12 +18364,13 @@ test "ui chrome: 120x30 rail header, rules, tabs and status boundary" {
     try frame.expectCellUl(&grid, tabs_row, content_col + 1, packRgb(0x7E, 0x9C, 0xD8));
     try std.testing.expectEqual(packRgb(0x7E, 0x9C, 0xD8), grid.fg_buf[tabs_row * grid.cols + content_col]);
     try std.testing.expectEqual(aiStatusBg(), aiCellBg(&grid, tabs_row, content_col + 7));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiTabsSepRow(30), rail_col));
+    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiTabsSepRow(&grid), rail_col));
 
     // Switching tabs moves the marker and selection without moving labels.
     try sess.send("\t");
     try sess.send("d");
     try gridWaitFor(&sess, &grid, "no pending changes", 4000);
+    tabs_row = aiTabsRow(&grid);
     try std.testing.expect(aiRowContains(&grid, tabs_row, "chat  >changes 0  tools  terminal"));
     try std.testing.expect(aiCellBlank(&grid, tabs_row, content_col + 5));
     try std.testing.expectEqual(aiMutedSelBg(), aiCellBg(&grid, tabs_row, content_col + 6));
@@ -16106,10 +18436,10 @@ test "ui chrome: 80x24 drawer header, tabs and status boundary" {
     // Drawer gutter leaves one blank column before the rail border.
     try std.testing.expect(aiCellBlank(&grid, 1, 45));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, 1, 46));
-    const tabs_row = aiTabsRow(24);
+    const tabs_row = aiTabsRow(&grid);
     try std.testing.expect(aiRowContains(&grid, tabs_row, ">chat changes 0 tools terminal"));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiTabsSepRow(24), rail_col));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiWorkboxHeaderRow(24) - 1, rail_col));
+    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiTabsSepRow(&grid), rail_col));
+    try std.testing.expectEqualStrings("│", aiCellText(&grid, aiWorkboxHeaderRow(&grid) - 1, rail_col));
     // One status row; the prompt owns the row immediately above it.
     try std.testing.expectEqual(aiStatusBg(), aiCellBg(&grid, 23, 79));
     try std.testing.expect(aiRowContains(&grid, 23, "[NORMAL]"));
@@ -16274,7 +18604,7 @@ test "ui chrome: theme matrix colors active tabs, separators and focused borders
         try gridWaitFor(&sess, &grid, "NORMAL", 8000);
         try gridWaitFor(&sess, &grid, "theme matrix fixture", 5000);
         try sess.send(" e");
-        try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
+        try gridWaitFor(&sess, &grid, "Files", 5000);
         try gridWaitFor(&sess, &grid, "Files", 5000);
 
         const nav_row = navTabsRow();
@@ -16286,33 +18616,37 @@ test "ui chrome: theme matrix colors active tabs, separators and focused borders
         sample.nav_tab_ul = frame.cellUl(&grid, nav_row, files_col);
         sample.nav_sep_fg = grid.fg_buf[nav_row * grid.cols + notes_col - 1]; // "│"
         // Navigator owns the keyboard after <leader>e: active panel border.
-        sample.nav_border_fg = grid.fg_buf[2 * grid.cols + 0];
+        sample.nav_border_fg = grid.fg_buf[2 * grid.cols + 29];
 
         try std.testing.expectEqual(tc.bg_sel, sample.nav_tab_bg);
         try std.testing.expectEqual(tc.fg, sample.nav_tab_fg);
         try std.testing.expectEqual(tc.accent_alt, sample.nav_tab_ul);
         try std.testing.expect(frame.cellUnderlined(&grid, nav_row, files_col));
         try std.testing.expectEqual(tc.win_sep, sample.nav_sep_fg);
-        try std.testing.expectEqual(tc.win_sep_active, sample.nav_border_fg);
+        try std.testing.expectEqual(tc.win_sep, sample.nav_border_fg);
 
         try sess.send(" a");
         try gridWaitFor(&sess, &grid, "AGENTS", 5000);
         try gridWaitFor(&sess, &grid, "❯ ", 4000);
 
         const rail_col = aiRailCol(120);
-        const tabs_row = aiTabsRow(30);
+        const tabs_row = aiTabsRow(&grid);
         const content_col = aiTabsContentCol(rail_col);
-        sample.nav_border_fg = grid.fg_buf[2 * grid.cols + 0]; // now inactive
+        try std.testing.expect(!grid.contains("Files")); // navigator suspended
         sample.rail_border_fg = grid.fg_buf[5 * grid.cols + rail_col];
         sample.workbox_tab_bg = aiCellBg(&grid, tabs_row, content_col + 1);
         sample.workbox_tab_fg = grid.fg_buf[tabs_row * grid.cols + content_col + 1];
         sample.workbox_tab_ul = frame.cellUl(&grid, tabs_row, content_col + 1);
         // Quiet borders replace the old accent tab/rule separators.
         sample.workbox_sep_fg = grid.fg_buf[tabs_row * grid.cols + rail_col];
-        sample.workbox_rule_fg = grid.fg_buf[aiTabsSepRow(30) * grid.cols + rail_col];
+        sample.workbox_rule_fg = grid.fg_buf[aiTabsSepRow(&grid) * grid.cols + rail_col];
         // Attached thread row (the rail header is row 0, the workspace
         // group row 1, thread rows start at row 2). Prompt focus uses the
         // same soft selection wash as Workbox and an accent_alt marker.
+        // Ctrl-w a explicitly reveals threads; clicking Workbox tabs alone
+        // must not make the browser appear or move its labels.
+        try sess.send("\t");
+        try gridSettle(&sess, &grid, 80, 1000);
         sample.thread_marker_fg = grid.fg_buf[2 * grid.cols + rail_col + 2];
         sample.thread_marker_bg = grid.bg_buf[2 * grid.cols + rail_col + 2];
         sample.status_rule_fg = grid.fg_buf[29 * grid.cols + 9];
@@ -16321,7 +18655,7 @@ test "ui chrome: theme matrix colors active tabs, separators and focused borders
         // carries one accent marker cell (no full-tab underline).
         sample.buffer_tab_fg = 0;
         sample.buffer_tab_ul = 0;
-        var bc: usize = 31;
+        var bc: usize = 0;
         while (bc < 70) : (bc += 1) {
             if (grid.bg_buf[bc] == tc.bg and
                 grid.fg_buf[bc] == tc.accent_alt and
@@ -16337,7 +18671,7 @@ test "ui chrome: theme matrix colors active tabs, separators and focused borders
         try std.testing.expectEqual(tc.workboxBg(), sample.workbox_tab_bg);
         try std.testing.expectEqual(tc.fg, sample.workbox_tab_fg);
         try std.testing.expectEqual(tc.accent_alt, sample.workbox_tab_ul);
-        try std.testing.expect(frame.cellUnderlined(&grid, tabs_row, content_col + 1));
+        try std.testing.expect(sample.workbox_tab_ul != 0);
         try std.testing.expectEqual(tc.win_sep_active, sample.workbox_sep_fg);
         try std.testing.expectEqual(tc.win_sep_active, sample.workbox_rule_fg);
         try std.testing.expectEqual(tc.accent_alt, sample.thread_marker_fg);
@@ -16375,7 +18709,7 @@ test "ui chrome: theme matrix colors active tabs, separators and focused borders
     }
 }
 
-test "ai workspace: thread B streams while A is frozen; transcripts never mix" {
+test "ai workspace: threads stream in parallel; transcripts never mix" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -16392,13 +18726,14 @@ test "ai workspace: thread B streams while A is frozen; transcripts never mix" {
     var dir_buf: [128]u8 = undefined;
     const dir = try aiMockDir(io, &dir_buf);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    // Slow "A" stream: enough events that switching away interrupts it.
+    // Slow A keeps reading its open inode while B starts with a replacement fixture.
     var stream_a = std.ArrayList(u8).empty;
     defer stream_a.deinit(alloc);
     var ai: usize = 0;
     while (ai < 300) : (ai += 1) {
         try stream_a.appendSlice(alloc, "data: {\"choices\":[{\"delta\":{\"content\":\"AAA-\"}}]}\n\n");
     }
+    try stream_a.appendSlice(alloc, "data: [DONE]\n\n");
     try aiWriteFile(io, dir, "stream.sse", stream_a.items);
     const mock_env = try std.fmt.allocPrint(alloc, "OZ_AI_MOCK_DIR={s}", .{dir});
     defer alloc.free(mock_env);
@@ -16411,7 +18746,6 @@ test "ai workspace: thread B streams while A is frozen; transcripts never mix" {
     try gridWaitFor(&sess, &grid, "NORMAL", 8000);
     try aiEnterRail(&sess, &grid);
 
-    const header_row = aiWorkboxHeaderRow(30);
     // Thread A streams.
     try sess.send("alpha\r");
     try gridWaitFor(&sess, &grid, "streaming…", 4000);
@@ -16421,21 +18755,21 @@ test "ai workspace: thread B streams while A is frozen; transcripts never mix" {
     defer alloc.free(req_a);
     try std.testing.expect(std.mem.indexOf(u8, req_a, "alpha") != null);
 
-    // New thread: switching away cancels A. The rail shows thread 2 and A's
-    // status is frozen as cancelled.
+    // New thread leaves A running, with an independent transcript.
     try sess.send("\t");
     try sess.send("n");
     try gridWaitFor(&sess, &grid, "thread 2", 3000);
-    try gridWaitFor(&sess, &grid, "cancelled", 4000);
-    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(300 * std.time.ns_per_ms), .real) catch {};
-
-    // Let A's worker finish before replacing the mock stream (a truncate
-    // while the cancelled worker still reads would race the test seam).
-    try aiWriteFile(io, dir, "stream.sse", "data: {\"choices\":[{\"delta\":{\"content\":\"banana\"}}]}\n\ndata: [DONE]\n\n");
+    // Atomically replace, never truncate the file A is still reading.
+    try aiWriteFile(io, dir, "next.sse", "data: {\"choices\":[{\"delta\":{\"content\":\"banana\"}}]}\n\ndata: [DONE]\n\n");
+    const old_path = try std.fmt.allocPrint(alloc, "{s}/next.sse", .{dir});
+    defer alloc.free(old_path);
+    const new_path = try std.fmt.allocPrint(alloc, "{s}/stream.sse", .{dir});
+    defer alloc.free(new_path);
+    try std.Io.Dir.renameAbsolute(old_path, new_path, io);
     try sess.send("beta\r");
     try gridWaitFor(&sess, &grid, "banana", 8000);
     try gridWaitFor(&sess, &grid, "idle", 4000);
-    try std.testing.expect(aiRowContains(&grid, header_row, "thread 2"));
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 2"));
 
     const req_b = try aiReadFile(io, alloc, dir, "request.json");
     defer alloc.free(req_b);
@@ -16444,36 +18778,20 @@ test "ai workspace: thread B streams while A is frozen; transcripts never mix" {
     // B's transcript has no A reply cells.
     try std.testing.expectEqual(@as(usize, 0), aiCountRailChar(&grid, 'A'));
 
-    // Switching back to A shows the frozen transcript and no B reply.
-    try sess.send("\t");
-    try sess.send("k");
-    try sess.send("\r");
-    // "thread 1 · cancelled" is unique to the workbox header (the thread
-    // rail renders the same title and status in separate columns), so this
-    // also waits for the switched-to frame to arrive.
-    try gridWaitFor(&sess, &grid, "thread 1 · cancelled", 4000);
-    try std.testing.expect(aiRowContains(&grid, header_row, "thread 1"));
+    // A remains live and eventually completes. No B reply enters A.
+    try sess.send("\x1b[5;5~");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 1", 4000);
     try gridWaitGone(&sess, &grid, "banana", 4000);
-    try gridWaitFor(&sess, &grid, "cancelled", 3000);
-    const frozen = aiCountRailChar(&grid, 'A');
-    try std.testing.expect(frozen > 0);
-    // No late cancelled-stream deltas may land after the switch.
-    var ticks: usize = 0;
-    while (ticks < 6) : (ticks += 1) {
-        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 100);
-        if (n > 0) {
-            sess.used += n;
-            grid.feed(sess.out[sess.used - n .. sess.used]);
-        }
-    }
-    try std.testing.expectEqual(frozen, aiCountRailChar(&grid, 'A'));
+    try gridWaitFor(&sess, &grid, "complete", 12000);
+    try std.testing.expect(aiCountRailChar(&grid, 'A') > 0);
+    try std.testing.expect(!grid.contains("cancelled"));
 
     // And back to B: A's reply text is gone, B's is present.
     try sess.send("\t");
     try sess.send("j");
     try sess.send("\r");
     try gridWaitFor(&sess, &grid, "banana", 4000);
-    try std.testing.expect(aiRowContains(&grid, header_row, "thread 2"));
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 2"));
     try std.testing.expectEqual(@as(usize, 0), aiCountRailChar(&grid, 'A'));
 
     try sess.send("\x1b"); // prompt -> editor (wide rail stays)
@@ -16792,8 +19110,8 @@ fn hintLabelAt(grid: *Grid, buf: *[3]u8, row: usize, col: usize, want: usize) []
 }
 
 /// Workbox tabs row (the rail metrics place it one row below the header).
-fn aiTabsRow(rows: usize) usize {
-    return aiWorkboxHeaderRow(rows) + 1;
+fn aiTabsRow(grid: *Grid) usize {
+    return aiWorkboxHeaderRow(grid) + 1;
 }
 
 /// Chat prompt row: the last rail row, above the bottom chrome.
@@ -16802,8 +19120,8 @@ fn aiPromptRow(rows: usize) usize {
 }
 
 /// Rule between the workbox tab strip and the body.
-fn aiTabsSepRow(rows: usize) usize {
-    return aiTabsRow(rows) + 1;
+fn aiTabsSepRow(grid: *Grid) usize {
+    return aiTabsRow(grid) + 1;
 }
 
 /// Glyphs that historically came from nerd-font/geometric ranges and can
@@ -16863,7 +19181,10 @@ test "hints: 120x30 dock labels the filetree and activates the docs row" {
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
 
-    // <leader>j: labels + status, focus unchanged (editor).
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try std.testing.expect(!grid.contains("AGENTS"));
+    // <leader>j: labels + status on the visible Files surface.
     try sess.send(" j");
     try gridWaitFor(&sess, &grid, "HINTS ·", 4000);
     try std.testing.expect(grid.contains("NORMAL"));
@@ -16890,7 +19211,7 @@ test "hints: 120x30 dock labels the filetree and activates the docs row" {
     }
     // Borders stay intact under the overlay: the label starts inside the
     // panel, and the status bar keeps NORMAL + HINTS on its own row.
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 0));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navBodyRow(), 0));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     // Typing the full label expands docs exactly like Enter: its children
@@ -16971,7 +19292,7 @@ test "hints: 120x30 dock buffer tab, workbox tab and agent thread targets" {
         if (std.mem.eql(u8, aiCellText(&grid, 0, scan), "│")) sep_col = scan;
     }
     const tab_start = (sep_col orelse (b_name -| 16)) + 1;
-    const target_col = tab_start + 2;
+    const target_col = tab_start + 1;
 
     try sess.send(" j");
     try gridWaitFor(&sess, &grid, "HINTS ·", 4000);
@@ -16995,9 +19316,9 @@ test "hints: 120x30 dock buffer tab, workbox tab and agent thread targets" {
     const changes_col = aiChangesTabCol(120);
     const want2 = hintLabelLenFor(hintTargetCount(&grid) orelse return error.TestUnexpectedResult);
     var label2_buf: [3]u8 = undefined;
-    const changes_label = hintLabelAt(&grid, &label2_buf, aiTabsRow(30), changes_col, want2);
+    const changes_label = hintLabelAt(&grid, &label2_buf, aiTabsRow(&grid), changes_col, want2);
     if (changes_label.len != want2) {
-        std.debug.print("tab hints: could not read workbox-tab label at ({d},{d}): {d}/{d}\n", .{ aiTabsRow(30), changes_col, changes_label.len, want2 });
+        std.debug.print("tab hints: could not read workbox-tab label at ({d},{d}): {d}/{d}\n", .{ aiTabsRow(&grid), changes_col, changes_label.len, want2 });
         grid.dump();
         return error.TestUnexpectedResult;
     }
@@ -17007,6 +19328,8 @@ test "hints: 120x30 dock buffer tab, workbox tab and agent thread targets" {
 
     // Agent thread target: thread 1's row is the first thread row; attaching
     // makes it the workbox header ("thread 1 · idle").
+    try sess.send("\x17a");
+    try gridSettle(&sess, &grid, 80, 1000);
     try sess.send(" j");
     try gridWaitFor(&sess, &grid, "HINTS ·", 4000);
     const want3 = hintLabelLenFor(hintTargetCount(&grid) orelse return error.TestUnexpectedResult);
@@ -17072,7 +19395,7 @@ test "hints: 80x24 drawer target works, Esc cancels without side effects" {
     const want = hintLabelLenFor(count);
     const changes_col = aiChangesTabCol(80);
     var label_buf: [3]u8 = undefined;
-    const changes_label = hintLabelAt(&grid, &label_buf, aiTabsRow(24), changes_col, want);
+    const changes_label = hintLabelAt(&grid, &label_buf, aiTabsRow(&grid), changes_col, want);
     if (changes_label.len != want) {
         std.debug.print("drawer hints: could not read workbox-tab label: {d}/{d}\n", .{ changes_label.len, want });
         grid.dump();
@@ -17196,19 +19519,15 @@ test "navigator: 120x30 tabs switch files/notes/agents with real content" {
     // Files: branded full navigator with OZ, workspace/branch, icon tabs.
     try sess.send(" e");
     try gridWaitFor(&sess, &grid, "build.zig", 6000);
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 6000);
+    try gridWaitFor(&sess, &grid, "Files", 6000);
     try std.testing.expect(!pathExists(io, notes_dir));
 
-    const top_row = navTabsRow() - 2;
-    try std.testing.expect(aiRowContains(&grid, top_row, "OZ"));
-    try std.testing.expect(aiRowContains(&grid, top_row, "╮"));
-    // Real workspace + git branch from the running repo (never a placeholder).
-    try std.testing.expect(aiRowContains(&grid, navTabsRow() - 1, "main"));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow() - 1, 0));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow() - 1, 29));
-    // Rule row closes the header before the content.
-    try std.testing.expectEqualStrings("├", aiCellText(&grid, navTabsRow() + 1, 0));
-    try std.testing.expectEqualStrings("┤", aiCellText(&grid, navTabsRow() + 1, 29));
+    try std.testing.expectEqual(@as(usize, 0), navTabsRow());
+    try std.testing.expect(aiRowContains(&grid, grid.rows - 1, "[main]"));
+    const panel = findNavigatorBox(&grid) orelse return error.TestUnexpectedResult;
+    // Labels near the top can arrive in an earlier PTY read than the divider.
+    try gutterWaitCell(&sess, &grid, panel.bottom, panel.right, "│");
+    try expectNavigatorPanel(&grid, panel);
 
     const tab_row = grid.rowText(navTabsRow());
     try std.testing.expect(std.mem.indexOf(u8, tab_row, "Files") != null);
@@ -17227,8 +19546,8 @@ test "navigator: 120x30 tabs switch files/notes/agents with real content" {
     var files_col = navTabStart(&grid, "Files") orelse return error.TestUnexpectedResult;
     var notes_col = navTabStart(&grid, "Notes") orelse return error.TestUnexpectedResult;
     var agents_col = navTabStart(&grid, "Agents") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), notes_col - 1));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), agents_col - 1));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navTabsRow(), notes_col - 1));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navTabsRow(), agents_col - 1));
     // Active tab uses bg_sel; the inactive ones keep the editor bg.
     try std.testing.expectEqual(navSelectedBg(), aiCellBg(&grid, navTabsRow(), files_col));
     try std.testing.expectEqual(navEditorBg(), aiCellBg(&grid, navTabsRow(), notes_col));
@@ -17246,7 +19565,7 @@ test "navigator: 120x30 tabs switch files/notes/agents with real content" {
     try std.testing.expectEqual(navSelectedBg(), aiCellBg(&grid, navTabsRow(), notes_col));
     try std.testing.expectEqual(navEditorBg(), aiCellBg(&grid, navTabsRow(), files_col));
     // Border frame intact around the content.
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 0));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navBodyRow(), 0));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 29));
 
     // Tab -> Agents: real thread model, grouped under the current workspace.
@@ -17421,11 +19740,19 @@ test "navigator: agents tab Enter attaches the selected real thread" {
     try gridWaitFor(&sess, &grid, "thread 1", 5000);
     try std.testing.expect(aiRowContains(&grid, navBodyRow(), "main"));
 
+    try sess.send(" e");
+    try gridWaitGone(&sess, &grid, "Files", 4000);
+    try sess.send("\x17h");
+    try gridWaitFor(&sess, &grid, "Space e opens Navigator", 4000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 4000);
+    try gridWaitRowContains(&sess, &grid, navBodyRow() + 1, "thread 1", 4000);
+
     // `n` on the navigator = aiNewThread: the rail opens on thread 2.
     try sess.send("n");
     try gridWaitFor(&sess, &grid, "thread 2", 5000);
     try gridWaitFor(&sess, &grid, "thread 2 ·", 5000);
-    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(30), "thread 2 · idle"));
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 2 · idle"));
 
     // Back to the navigator (Esc returns keys to the editor; the App focus
     // is still the navigator), select thread 1, Enter attaches it. Wait for
@@ -17433,18 +19760,16 @@ test "navigator: agents tab Enter attaches the selected real thread" {
     // next key into an Alt sequence.
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
-    try sess.send("k");
-    try sess.send("\r");
+    try sess.send(" e3k\r");
     try gridWaitFor(&sess, &grid, "thread 1 ·", 5000);
-    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(30), "thread 1 · idle"));
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 1 · idle"));
 
     // And again to thread 2: the workbox header/status follow the attach.
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
-    try sess.send("j");
-    try sess.send("\r");
+    try sess.send(" e3j\r");
     try gridWaitFor(&sess, &grid, "thread 2 ·", 5000);
-    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(30), "thread 2 · idle"));
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 2 · idle"));
 
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
@@ -17502,7 +19827,7 @@ test "hints: navigator tab and note row labels activate targets" {
     try gridWaitFor(&sess, &grid, "build.zig", 5000);
     try gridWaitGone(&sess, &grid, "HINTS ·", 4000);
     try std.testing.expect(!grid.contains("Alpha note"));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 0));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navBodyRow(), 0));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     // Back to Notes and open the note through its drawn row label. The
@@ -17617,10 +19942,10 @@ test "navigator: 80x24 compact rail + notes peek scroll" {
     // <leader>e at 80 opens the compact rail's 30-cell peek. The peek is a
     // real navigator box (brand + tabs + content), not a label-only stub.
     try sess.send(" e");
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
     try gridWaitFor(&sess, &grid, "Files", 5000);
-    try std.testing.expectEqualStrings("╮", aiCellText(&grid, navTabsRow() - 2, 29));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), 29));
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try std.testing.expectEqualStrings("×", aiCellText(&grid, navTabsRow(), 29));
+    try std.testing.expectEqualStrings("×", aiCellText(&grid, navTabsRow(), 29));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 29));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
@@ -17632,14 +19957,14 @@ test "navigator: 80x24 compact rail + notes peek scroll" {
     try std.testing.expect(aiRowContains(&grid, navBodyRow() + 1, "note-12.md"));
     try std.testing.expectEqual(navSelectedBg(), aiCellBg(&grid, navBodyRow(), 1));
 
-    try sess.send("jjjjjjjjj");
+    try sess.send("jjjjjjjjjjj");
     try gridWaitGone(&sess, &grid, "Note 12", 5000);
-    try std.testing.expect(aiRowContains(&grid, navBodyRow(), "Note 10"));
+    try std.testing.expect(aiRowContains(&grid, navBodyRow(), "Note 11"));
     try std.testing.expect(grid.contains("Note 03"));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     // ...and back up: the list restores the first note.
-    try sess.send("kkkkkkkkk");
+    try sess.send("kkkkkkkkkkk");
     try gridWaitFor(&sess, &grid, "Note 12", 5000);
     try std.testing.expect(aiRowContains(&grid, navBodyRow(), "Note 12"));
 
@@ -17648,7 +19973,7 @@ test "navigator: 80x24 compact rail + notes peek scroll" {
     try sess.send("\x1b");
     try gridWaitGone(&sess, &grid, "Note 12", 4000);
     try std.testing.expect(grid.contains("OZ"));
-    try std.testing.expect(!grid.contains("╭─ OZ"));
+    try std.testing.expect(!grid.contains("Files"));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, 3, nav_model.compact_width - 1));
     const marker = aiFindCell(&grid, "NAV80_MARKER");
     try std.testing.expect(marker != null);
@@ -17657,7 +19982,7 @@ test "navigator: 80x24 compact rail + notes peek scroll" {
     try aiQuit(&sess);
 }
 
-test "navigator: 120x30 brand header shows workspace, real branch and counts" {
+test "navigator: 120x30 one header keeps real counts with workspace and branch in status" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -17672,18 +19997,15 @@ test "navigator: 120x30 brand header shows workspace, real branch and counts" {
     try gridWaitFor(&sess, &grid, "⎇", 5000); // async git status settled
 
     try sess.send(" e");
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
-    try gridWaitFor(&sess, &grid, "Files", 5000);
-    const top = navTabsRow() - 2;
-    try std.testing.expect(aiRowContains(&grid, top, "OZ"));
-    // OZ uses the theme accent (bold is not carried by the cell grid; the
-    // generated style is unit-covered by chrome's theme matrix).
-    try std.testing.expectEqual(packRgb(0xE6, 0xC3, 0x84), grid.fg_buf[top * grid.cols + 3]);
-    try std.testing.expectEqualStrings("╮", aiCellText(&grid, top, 29));
-    // "main / <branch>" is only produced when a real branch is available.
-    try std.testing.expect(aiRowContains(&grid, navTabsRow() - 1, "main / "));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow() - 1, 0));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow() - 1, 29));
+    // A PTY read can end at "Files", before either right border arrives.
+    try gridWaitRowContains(&sess, &grid, navTabsRow(), "Files", 5000);
+    try gutterWaitCell(&sess, &grid, navTabsRow(), 29, "│");
+    try gutterWaitCell(&sess, &grid, navBodyRow(), 29, "│");
+    try std.testing.expect(aiRowContains(&grid, grid.rows - 1, "[main]"));
+    try std.testing.expect(aiRowContains(&grid, grid.rows - 1, "⎇"));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navTabsRow(), 0));
+    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), 29));
+    try std.testing.expectEqual(@as(usize, 1), navBodyRow());
     // Real cached counts: Files > 0, Notes unknown until loaded, Agents 0.
     try std.testing.expect(navTabCount(&grid, "Files") != null);
     try std.testing.expectEqual(@as(?usize, null), navTabCount(&grid, "Notes"));
@@ -17692,7 +20014,7 @@ test "navigator: 120x30 brand header shows workspace, real branch and counts" {
     const files_col = navTabStart(&grid, "Files") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(navSelectedBg(), aiCellBg(&grid, navTabsRow(), files_col));
     try std.testing.expectEqual(packRgb(0x7E, 0x9C, 0xD8), grid.fg_buf[navTabsRow() * grid.cols + files_col]);
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 0));
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, navBodyRow(), 0));
     try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 29));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
@@ -17733,11 +20055,11 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
 
     // Explicit navigator entry opens the real 30-cell peek over the editor.
     try sess.send(" e");
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
+    try gridWaitFor(&sess, &grid, "Files", 5000);
     try gridWaitFor(&sess, &grid, "Files", 5000);
     try gridWaitFor(&sess, &grid, "sub", 5000);
-    try std.testing.expectEqualStrings("╮", aiCellText(&grid, navTabsRow() - 2, 29));
-    try std.testing.expectEqualStrings("│", aiCellText(&grid, navTabsRow(), 29));
+    try std.testing.expectEqualStrings("×", aiCellText(&grid, navTabsRow(), 29));
+    try std.testing.expectEqualStrings("×", aiCellText(&grid, navTabsRow(), 29));
 
     // 2/3/1 switch the peek's real content while the navigator owns keys;
     // Tab/Shift-Tab cycle the same model.
@@ -17755,9 +20077,9 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     // Esc closes only the peek: the icon rail remains and the editor gets
     // its full width back (text starts at the compact gutter).
     try sess.send("\x1b");
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
-    try std.testing.expect(aiRowContains(&grid, 2, "OZ"));
+    try std.testing.expect(aiRowContains(&grid, 0, "OZ"));
     try std.testing.expectEqualStrings("\u{f07b}", aiCellText(&grid, navCompactTabRow(0), 2));
     try std.testing.expectEqualStrings("\u{f0219}", aiCellText(&grid, navCompactTabRow(1), 2));
     try std.testing.expectEqualStrings("\u{f0c0}", aiCellText(&grid, navCompactTabRow(2), 2));
@@ -17780,12 +20102,12 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     try gridWaitFor(&sess, &grid, "Alpha note", 5000);
     // A click on the peek header (no target) must not fall through to the
     // editor pane underneath and close the peek.
-    try mouseClickAt(&sess, 20, navTabsRow() - 1);
+    try mouseClickAt(&sess, 28, navTabsRow());
     _ = try uiPump(&sess, &grid, 250);
-    try std.testing.expect(grid.contains("╭─ OZ"));
+    try std.testing.expect(grid.contains("Files"));
     // A click outside the 30-cell peek does close it and returns the editor.
     try mouseClickAt(&sess, 40, 10);
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
 
     // Keyboard hints target the compact icons too (labels sit at the rail's
@@ -17803,16 +20125,16 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     }
     try sess.send(notes_label);
     try gridWaitFor(&sess, &grid, "Alpha note", 5000);
-    try std.testing.expect(grid.contains("╭─ OZ"));
+    try std.testing.expect(grid.contains("Files"));
     try sess.send("\x1b");
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
 
     // Opening a note closes the peek and returns the editor.
     try mouseClickAt(&sess, 2, navCompactTabRow(1));
     try gridWaitFor(&sess, &grid, "Alpha note", 5000);
     try mouseClickAt(&sess, 5, navBodyRow());
     try gridWaitFor(&sess, &grid, "# Alpha note", 5000);
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
 
     // Opening a file from Files closes the peek as well. second.txt lives in
@@ -17822,7 +20144,7 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     try gridWaitFor(&sess, &grid, "second.txt", 5000);
     try sess.send("jj\r");
     try gridWaitFor(&sess, &grid, "INNER_COMPACT_MARKER", 5000);
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
@@ -17830,8 +20152,8 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     // the navigator peek; Esc closes the drawer and leaves the rail.
     try sess.send("\x17a");
     try gridWaitFor(&sess, &grid, "AGENTS", 5000);
-    try std.testing.expect(!grid.contains("╭─ OZ"));
-    try std.testing.expect(navCompactRailVisible(&grid));
+    try std.testing.expect(!grid.contains("Files"));
+    try std.testing.expect(!navCompactRailVisible(&grid));
     try sess.send("\x1b");
     try gridWaitGone(&sess, &grid, "AGENTS", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
@@ -17842,7 +20164,7 @@ test "navigator: 80x24 compact rail 1/2/3, hints, outside click and drawer" {
     try gridWaitFor(&sess, &grid, "thread 1", 5000);
     try sess.send("n");
     try gridWaitFor(&sess, &grid, "thread 2", 5000);
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try gridWaitFor(&sess, &grid, "AGENTS", 5000);
     try sess.send("\x1b");
     try gridWaitGone(&sess, &grid, "AGENTS", 4000);
@@ -17889,22 +20211,22 @@ test "navigator: 60x24 compact peek and rail never overflow" {
     try gridWaitFor(&sess, &grid, "NORMAL", 8000);
 
     try sess.send(" e");
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
+    try gridWaitFor(&sess, &grid, "Files", 5000);
     try std.testing.expectEqualStrings("│", aiCellText(&grid, navBodyRow(), 29));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     try sess.send("\x1b");
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
     const marker_cell = aiFindCell(&grid, "COMPACT60_MARKER") orelse return error.TestUnexpectedResult;
     try std.testing.expect(marker_cell.col >= nav_model.compact_width + nav_model.gutter);
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     try mouseClickAt(&sess, 2, navCompactTabRow(0));
-    try gridWaitFor(&sess, &grid, "╭─ OZ", 5000);
+    try gridWaitFor(&sess, &grid, "Files", 5000);
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
     try sess.send("\x1b");
-    try gridWaitGone(&sess, &grid, "╭─ OZ", 4000);
+    try gridWaitGone(&sess, &grid, "Files", 4000);
     try std.testing.expect(navCompactRailVisible(&grid));
 
     try aiQuit(&sess);
@@ -19407,7 +21729,7 @@ test "terminal: Ctrl+c kills a running command and sends no follow-up" {
     try aiQuit(&sess);
 }
 
-test "terminal: thread switch kills a running command; no result crosses threads" {
+test "terminal: thread switch preserves a running command; no result crosses threads" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -19425,20 +21747,18 @@ test "terminal: thread switch kills a running command; no result crosses threads
     }
     var late_buf: [220:0]u8 = undefined;
     const late = try bufPrintZ(&late_buf, "{s}/switch_late.txt", .{root});
-    var req2_buf: [260]u8 = undefined;
-    const req2_path = try std.fmt.bufPrint(&req2_buf, "{s}/request-2.json", .{root});
 
     var dir_buf: [128]u8 = undefined;
     const dir = try aiMockDir(io, &dir_buf);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    const args = try aiTerminalArgs(alloc, "(sleep 1; printf LATE > switch_late.txt) & wait", 10000);
+    const args = try aiTerminalArgs(alloc, "printf ready > started; while [ ! -e release ]; do sleep 0.02; done; printf LATE > switch_late.txt; printf BACKGROUND_TERMINAL_RESULT", 10000);
     defer alloc.free(args);
     const round1 = try aiToolCallsSse(alloc, &.{
         .{ .id = "call_term_switch", .name = "terminal", .args = args },
     });
     defer alloc.free(round1);
     try aiWriteFile(io, dir, "stream-1.sse", round1);
-    const round2 = try aiTextSse(alloc, "SWITCH_FOLLOWUP_SHOULD_NOT_APPEAR");
+    const round2 = try aiTextSse(alloc, "SWITCH_FOLLOWUP_DONE");
     defer alloc.free(round2);
     try aiWriteFile(io, dir, "stream-2.sse", round2);
     const mock_env = try std.fmt.allocPrint(alloc, "OZ_AI_MOCK_DIR={s}", .{dir});
@@ -19458,6 +21778,7 @@ test "terminal: thread switch kills a running command; no result crosses threads
     try gridWaitFor(&sess, &grid, "[a] allow", 10000);
     try sess.send("a");
     try gridWaitFor(&sess, &grid, "terminal · running", 5000);
+    try waitBarrierMarker(io, alloc, root, "started", 5000);
     try sess.send("n");
     try gridWaitFor(&sess, &grid, "thread 2", 5000);
     // Thread 2's Terminal tab is empty, not the other thread's result.
@@ -19466,20 +21787,24 @@ test "terminal: thread switch kills a running command; no result crosses threads
     try sess.send("r");
     try gridWaitFor(&sess, &grid, "no pending terminal command", 5000);
     try std.testing.expect(!grid.contains("running…"));
-    std.Io.sleep(io, .fromMilliseconds(1300), .real) catch {};
     try std.testing.expect(!aiFileExists(io, late));
-    try std.testing.expect(!pathExists(io, req2_path));
+    try aiWriteFile(io, root, "release", "go");
+    try waitBarrierMarker(io, alloc, root, "switch_late.txt", 5000);
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expect(!grid.contains("BACKGROUND_TERMINAL_RESULT"));
+    try std.testing.expect(!grid.contains("SWITCH_FOLLOWUP_DONE"));
 
-    // Back to thread 1: the frozen card says cancelled, and no follow-up ran.
+    // Only A receives its real terminal result and follow-up.
     try sess.send("k");
     try sess.send("\r");
     try gridWaitFor(&sess, &grid, "thread 1", 5000);
     // Selecting a thread focuses its prompt/Chat; re-open the Terminal tab.
     try sess.send("\t");
     try sess.send("r");
-    try gridWaitFor(&sess, &grid, "terminal · cancelled", 5000);
-    try gridWaitFor(&sess, &grid, "cancelled · command stopped", 5000);
-    try std.testing.expect(!grid.contains("SWITCH_FOLLOWUP_SHOULD_NOT_APPEAR"));
+    try gridWaitFor(&sess, &grid, "BACKGROUND_TERMINAL_RESULT", 5000);
+    try std.testing.expect(!grid.contains("cancelled"));
+    try sess.send("c");
+    try gridWaitFor(&sess, &grid, "SWITCH_FOLLOWUP_DONE", 6000);
 
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
@@ -20125,6 +22450,121 @@ test "approval: multi-file apply_patch writes both files, updates both buffers, 
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
 
     try aiQuit(&sess);
+}
+
+test "folds: multi-file agent patch preserves closed folds, undo and redo" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var root_buf: [160:0]u8 = undefined;
+    const root = try bufPrintZ(&root_buf, "/tmp/oz_fold_patch_{d}_{d}", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    var a_buf: [220:0]u8 = undefined;
+    var b_buf: [220:0]u8 = undefined;
+    const a_path = try bufPrintZ(&a_buf, "{s}/a.py", .{root});
+    const b_path = try bufPrintZ(&b_buf, "{s}/b.txt", .{root});
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, a_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "def alpha():\n    body a1\ntail line\n");
+    }
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, b_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "gamma\n");
+    }
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = try aiMockDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const patch_args = try aiPatchArgs(alloc,
+        \\diff --git a/a.py b/a.py
+        \\--- a/a.py
+        \\+++ b/a.py
+        \\@@ -1,3 +1,3 @@
+        \\ def alpha():
+        \\     body a1
+        \\-tail line
+        \\+TAIL LINE
+        \\diff --git a/b.txt b/b.txt
+        \\--- a/b.txt
+        \\+++ b/b.txt
+        \\@@ -1 +1 @@
+        \\-gamma
+        \\+GAMMA
+        \\
+    );
+    defer alloc.free(patch_args);
+    const round1 = try aiToolCallsSse(alloc, &.{
+        .{ .id = "call_fold_patch", .name = "apply_patch", .args = patch_args },
+    });
+    defer alloc.free(round1);
+    try aiWriteFile(io, dir, "stream-1.sse", round1);
+    const round2 = try aiTextSse(alloc, "FOLD_PATCH_DONE");
+    defer alloc.free(round2);
+    try aiWriteFile(io, dir, "stream-2.sse", round2);
+    const mock_env = try std.fmt.allocPrint(alloc, "OZ_AI_MOCK_DIR={s}", .{dir});
+    defer alloc.free(mock_env);
+
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, a_path }, &.{ mock_env, "OZ_AI_MODEL=mock-model" }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 30, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    try gridWaitFor(&sess, &grid, "body a1", 5000);
+
+    // Close alpha's fold, then open the second patch target so BOTH buffers
+    // are live when the multi-file patch is approved (approval then replaces
+    // each buffer's whole text instead of applying a localized edit).
+    try sess.send("za");
+    try gridWaitFor(&sess, &grid, "… 1 lines", 5000);
+    try gridWaitGone(&sess, &grid, "body a1", 5000);
+    try sess.send(":e b.txt\r");
+    try gridWaitFor(&sess, &grid, "gamma", 5000);
+    try sess.send(":e a.py\r");
+    try gridWaitFor(&sess, &grid, "… 1 lines", 5000);
+    try std.testing.expect(!grid.contains("body a1"));
+
+    try aiEnterRail(&sess, &grid);
+    try sess.send("patch both files while alpha is folded");
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "changes 1", 10000);
+    try gridWaitFor(&sess, &grid, "file 1/2", 5000);
+    try gridWaitFor(&sess, &grid, "TAIL LINE", 5000);
+    try gridWaitFor(&sess, &grid, "idle", 10000);
+
+    // Review + approve the patch set.
+    try sess.send("c");
+    try gridWaitFor(&sess, &grid, "2 files", 8000);
+    try gridWaitFor(&sess, &grid, "FOLD_PATCH_DONE", 10000);
+    try sess.send("d");
+    try gridWaitFor(&sess, &grid, "[a] approve", 5000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "changes 0", 5000);
+    try gridWaitFor(&sess, &grid, "TAIL LINE", 5000);
+    // Whole-document replacement must re-anchor the closed fold by header
+    // text: the body stays hidden and the marker stays on the header.
+    try std.testing.expect(grid.contains("… 1 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try expectNoDirtyMarker(&grid);
+
+    // Agent-patch undo/redo goes through the same transform (the transaction
+    // is one whole-document edit in each direction).
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "tail line", 5000);
+    try std.testing.expect(grid.contains("… 1 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "TAIL LINE", 5000);
+    try std.testing.expect(grid.contains("… 1 lines"));
+    try std.testing.expect(!grid.contains("body a1"));
+
+    const exit_code = try sess.commandAndWaitExit(":qa!\r");
+    if (exit_code != 0) std.debug.print("fold patch exit {d}\n", .{exit_code});
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
 }
 
 test "approval: multi-file apply_patch deny via mouse writes nothing" {
@@ -21915,31 +24355,21 @@ fn gridSettle(sess: *Session, grid: *Grid, quiet_ms: i32, timeout_ms: i32) !void
 /// three tabs, so "files" may be overwritten in a hint frame. The navigator
 /// is the only 30-cell box starting at column 0.
 fn findNavigatorBox(grid: *Grid) ?frame.Rect {
-    var r: usize = 0;
-    while (r + 2 < grid.rows) : (r += 1) {
-        if (!std.mem.eql(u8, frame.cellText(grid, r, 0), "╭")) continue;
-        const rect = frame.boxRect(grid, r) orelse continue;
-        if (rect.left == 0 and rect.right == 29) return rect;
-    }
-    return null;
+    // Identify the shared divider even when hints obscure the mode labels.
+    if (grid.cols <= 29 or grid.rows < 3) return null;
+    if (!std.mem.eql(u8, frame.cellText(grid, 1, 29), "│")) return null;
+    if (!std.mem.eql(u8, frame.cellText(grid, 1, 0), " ")) return null;
+    return .{ .top = 0, .left = 0, .right = 29, .bottom = grid.rows - 2 };
 }
 
-/// The full/peek navigator is a closed box whose header contains one
-/// internal `├──┤` rule (below the tab strip). `frame.expectBorderBox` treats
-/// every interior row as `│`, so assert the real structure here.
 fn expectNavigatorPanel(grid: *Grid, rect: frame.Rect) !void {
-    try std.testing.expectEqualStrings("╭", frame.cellText(grid, rect.top, rect.left));
-    try std.testing.expectEqualStrings("╮", frame.cellText(grid, rect.top, rect.right));
-    try std.testing.expectEqualStrings("╰", frame.cellText(grid, rect.bottom, rect.left));
-    try std.testing.expectEqualStrings("╯", frame.cellText(grid, rect.bottom, rect.right));
-    const rule_row = rect.top + nav_model.full_header_rows - 1;
-    var r = rect.top + 1;
-    while (r < rect.bottom) : (r += 1) {
-        const want_left = if (r == rule_row) "├" else "│";
-        const want_right = if (r == rule_row) "┤" else "│";
-        try std.testing.expectEqualStrings(want_left, frame.cellText(grid, r, rect.left));
-        try std.testing.expectEqualStrings(want_right, frame.cellText(grid, r, rect.right));
+    // Open left edge and one continuous shared right rule, without corners,
+    // a bottom frame, or a second header. Every body row remains owned.
+    for (rect.top + 1..rect.bottom + 1) |r| {
+        try std.testing.expectEqualStrings(" ", frame.cellText(grid, r, rect.left));
+        try std.testing.expectEqualStrings("│", frame.cellText(grid, r, rect.right));
     }
+    try std.testing.expect(rowContains(grid, rect.top, "Files") or rowContains(grid, grid.rows - 1, "HINTS"));
 }
 
 fn assertScenario(sc: Scenario, grid: *Grid) !void {
@@ -21954,6 +24384,7 @@ fn assertScenario(sc: Scenario, grid: *Grid) !void {
         (if (cols < 90) .drawer else .docked)
     else
         sc.rail;
+    const has_navigator = sc.filetree and final_rail == .hidden;
     const lay = ai_ws.layout(cols, final_rail != .hidden);
     try std.testing.expectEqual(expectedRailMode(final_rail), lay.mode);
 
@@ -21975,7 +24406,7 @@ fn assertScenario(sc: Scenario, grid: *Grid) !void {
         try std.testing.expectEqual(@as(u32, 0), lay.rail_width);
     }
 
-    if (sc.filetree and cols >= nav_model.full_min_cols) {
+    if (has_navigator and cols >= nav_model.full_min_cols) {
         // One blank column separates the 30-cell navigator box from editor
         // content; the editor's first text cell is at column 31.
         try frame.expectCellBg(grid, 1, 30, aiEditorBg());
@@ -22044,7 +24475,7 @@ fn assertScenario(sc: Scenario, grid: *Grid) !void {
                 @as(usize, lay.editor_width) - 1,
             .bottom = @as(usize, rows) - 1,
         };
-        const editor_marker = if (lay.mode == .drawer and sc.filetree) "GOLDEN_EDIT" else "GOLDEN_EDITOR";
+        const editor_marker = "GOLDEN_EDITOR";
         try frame.expectTextInRegion(grid, visible_editor, editor_marker);
     } else {
         try frame.expectNoHorizontalOverflow(grid, @as(usize, cols));
@@ -22061,24 +24492,24 @@ fn assertScenario(sc: Scenario, grid: *Grid) !void {
             // Every workbox tab is a target: the first one's top-left cell
             // holds a charset label glyph, while the rail's left border and
             // right edge stay untouched.
-            const tabs_row = aiTabsRow(@as(usize, rows));
+            const tabs_row = aiTabsRow(grid);
             const label_cell = frame.cellText(grid, tabs_row, @as(usize, lay.rail_col) + 2);
             try std.testing.expect(label_cell.len == 1 and hintIsChar(label_cell[0]));
             try std.testing.expectEqualStrings("│", frame.cellText(grid, tabs_row, @as(usize, lay.rail_col)));
         }
     }
 
-    if (sc.filetree) {
+    if (has_navigator) {
         // <90 cols with the Agent drawer open: opening the rail closed the
         // peek, so the resting compact icon rail is what remains.
         const compact_rail = sc.compact_rail or (cols < nav_model.full_min_cols and final_rail != .hidden);
         if (compact_rail) {
             const rail_w: usize = nav_model.compact_width;
             try frame.expectTextInRegion(grid, frame.Rect{
-                .top = 2,
+                .top = 0,
                 .left = 0,
                 .right = rail_w - 1,
-                .bottom = 2,
+                .bottom = 0,
             }, "OZ");
             var rr: usize = 2;
             while (rr + 2 < rows) : (rr += 1) {
@@ -22109,7 +24540,15 @@ fn assertScenario(sc: Scenario, grid: *Grid) !void {
         }
     }
 
+    if (sc.filetree and !has_navigator) {
+        try std.testing.expect(findNavigatorBox(grid) == null);
+        try std.testing.expect(!navCompactRailVisible(grid));
+    }
     for (sc.expect_text) |needle| {
+        if (!has_navigator and (std.mem.eql(u8, needle, "Files") or std.mem.eql(u8, needle, "OZ"))) {
+            try std.testing.expect(!grid.contains(needle));
+            continue;
+        }
         const whole = frame.Rect{
             .top = 0,
             .left = 0,
@@ -22561,7 +25000,7 @@ test "ai workspace: Ctrl-w A switches Agent-focus and restores navigator layouts
     try sess.send("\x17A");
     try gridSettle(&sess, &grid, 250, 5000);
     try std.testing.expectEqualStrings("│", aiCellText(&grid, 5, 82));
-    try std.testing.expect(findNavigatorBox(&grid) != null);
+    try std.testing.expect(findNavigatorBox(&grid) == null);
 
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, 82, false, 3000);
@@ -22577,7 +25016,7 @@ const golden = @import("golden.zig");
 /// plain-text file in a fixed non-git cwd, a fixed theme/HOME, the mock
 /// stream, and the same key sequence. Volatile inputs (paths, branch, time)
 /// are absent by construction; the frame is stable across runs.
-fn runAiGolden(name: []const u8, rows: u16, cols: u16, golden_rel_path: []const u8, agent_focus: bool) !void {
+fn runAiGolden(name: []const u8, rows: u16, cols: u16, golden_rel_path: []const u8, surface: enum { coding, agent_focus, window_prefix }) !void {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -22621,34 +25060,44 @@ fn runAiGolden(name: []const u8, rows: u16, cols: u16, golden_rel_path: []const 
     // The text-file LSP probe settles to this deterministic label; waiting
     // for it keeps the status bar identical between fresh and warm runs.
     try gridWaitFor(&sess, &grid, "NoLspServer", 5000);
-    try sess.send(if (agent_focus) "\x17A" else " a");
+    try sess.send(if (surface == .agent_focus) "\x17A" else " a");
     try gridWaitFor(&sess, &grid, "AGENTS", 5000);
     try gridWaitFor(&sess, &grid, "thread 1", 4000);
     try gridWaitFor(&sess, &grid, "❯ ", 4000);
     try sess.send("hello");
     try gridWaitFor(&sess, &grid, "hello", 3000);
-    try sess.send("\r");
-    try gridWaitFor(&sess, &grid, "mock reply", 8000);
-    try gridWaitFor(&sess, &grid, "idle", 5000);
+    if (surface == .window_prefix) {
+        try sess.send("\t\x17");
+        try gridWaitFor(&sess, &grid, "Ctrl-w a input", 4000);
+        try gridWaitRowContains(&sess, &grid, rows - 1, "Ctrl-w …", 4000);
+    } else {
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "mock reply", 8000);
+        try gridWaitFor(&sess, &grid, "idle", 5000);
+    }
     try gridSettle(&sess, &grid, 400, 6000);
 
     try golden.check(io, alloc, &grid, name, golden_rel_path);
 }
 
 test "golden: 120x30 docked AI workspace" {
-    try runAiGolden("ai-dock-120x30", 30, 120, "test/golden/ai-dock-120x30.txt", false);
+    try runAiGolden("ai-dock-120x30", 30, 120, "test/golden/ai-dock-120x30.txt", .coding);
 }
 
 test "golden: 100x30 docked AI workspace" {
-    try runAiGolden("ai-dock-100x30", 30, 100, "test/golden/ai-dock-100x30.txt", false);
+    try runAiGolden("ai-dock-100x30", 30, 100, "test/golden/ai-dock-100x30.txt", .coding);
 }
 
 test "golden: 80x24 narrow AI drawer" {
-    try runAiGolden("ai-drawer-80x24", 24, 80, "test/golden/ai-drawer-80x24.txt", false);
+    try runAiGolden("ai-drawer-80x24", 24, 80, "test/golden/ai-drawer-80x24.txt", .coding);
+}
+
+test "golden: Agent window prefix and prompt focus shortcut" {
+    try runAiGolden("ai-window-prefix", 30, 120, "test/golden/ai-window-prefix.txt", .window_prefix);
 }
 
 test "golden: 120x30 Agent-focus workspace" {
-    try runAiGolden("ai-focus-120x30", 30, 120, "test/golden/ai-focus-120x30.txt", true);
+    try runAiGolden("ai-focus-120x30", 30, 120, "test/golden/ai-focus-120x30.txt", .agent_focus);
 }
 
 /// A modal picker still owns a compact status band. This frame locks the
@@ -22754,14 +25203,6 @@ fn uiCellBg(grid: *Grid, row: usize, col: usize) u32 {
     return grid.bg_buf[row * grid.cols + col];
 }
 
-fn uiExpectContextRow(grid: *Grid, row: usize, bg: u32) !void {
-    try std.testing.expect(aiRowContains(grid, row, "Ask agent"));
-    var c: usize = 0;
-    while (c < grid.cols) : (c += 1) {
-        try std.testing.expectEqual(bg, uiCellBg(grid, row, c));
-    }
-}
-
 /// One 120/100/80 buffer-strip scenario: five real files (short, long,
 /// plain, note, diff), the active tab visible and underlined, a close hint
 /// target on the active tab, and content starting below the shared rule.
@@ -22807,10 +25248,10 @@ fn bufferStripCase(io: Io, alloc: std.mem.Allocator, cols: u16) !void {
     }
     try gridSettle(&sess, &grid, 120, 3000);
 
-    // Label row + editor context row; content starts at 2.
+    // One local label row; source starts immediately below it.
     const marker = aiFindCell(&grid, "STRIP_MARKER") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 2), marker.row);
-    try uiExpectContextRow(&grid, 1, aiEditorBg());
+    try std.testing.expectEqual(@as(usize, 1), marker.row);
+    try std.testing.expect(!grid.contains("Ask agent"));
     // Active emphasis lives inside the label row on the editor surface.
     const active_underline = uiFgRun(&grid, 0, packRgb(0x7E, 0x9C, 0xD8)) orelse {
         std.debug.print("no active underline at {d}x{d}\n", .{ rows, cols });
@@ -22818,7 +25259,7 @@ fn bufferStripCase(io: Io, alloc: std.mem.Allocator, cols: u16) !void {
         return error.TestUnexpectedResult;
     };
     try std.testing.expect(active_underline.end < cols);
-    try std.testing.expectEqual(aiEditorBg(), uiCellBg(&grid, 1, active_underline.start - 1));
+    try std.testing.expectEqual(aiEditorBg(), uiCellBg(&grid, 0, active_underline.start));
 
     // The editor-colored body includes padding and close; text underlines
     // stay inside it rather than replacing the whole context row.
@@ -22833,7 +25274,7 @@ fn bufferStripCase(io: Io, alloc: std.mem.Allocator, cols: u16) !void {
     try std.testing.expect(bg_start != null);
     try std.testing.expect(bg_end - bg_start.? + 1 >= tabstrip_min_body);
     try std.testing.expect(active_underline.start >= bg_start.? and active_underline.end <= bg_end);
-    const close_col = bg_end - 2;
+    const close_col = bg_end - 1;
     try std.testing.expectEqualStrings("×", aiCellText(&grid, 0, close_col));
     const sep_count = uiCountText(&grid, 0, "│");
     try std.testing.expect(sep_count >= 1);
@@ -22866,12 +25307,12 @@ fn bufferStripCase(io: Io, alloc: std.mem.Allocator, cols: u16) !void {
     try gridWaitFor(&sess, &grid, "HINTS ·", 4000);
     const want = hintLabelLenFor(hintTargetCount(&grid) orelse return error.TestUnexpectedResult);
     var tab_buf: [3]u8 = undefined;
-    const tab_label = hintLabelAt(&grid, &tab_buf, 0, moved_bg_start.? + 2, want);
+    const tab_label = hintLabelAt(&grid, &tab_buf, 0, moved_bg_start.? + 1, want);
     try std.testing.expectEqual(want, tab_label.len);
     var close_buf: [3]u8 = undefined;
-    const close_label = hintLabelAt(&grid, &close_buf, 0, moved_bg_end - 2, want);
+    const close_label = hintLabelAt(&grid, &close_buf, 0, moved_bg_end - 1, want);
     if (close_label.len != want) {
-        std.debug.print("close hint missing at ({d},{d}) at {d}x{d}\n", .{ 0, moved_bg_end - 2, rows, cols });
+        std.debug.print("close hint missing at ({d},{d}) at {d}x{d}\n", .{ 0, moved_bg_end - 1, rows, cols });
         grid.dump();
         return error.TestUnexpectedResult;
     }
@@ -22882,19 +25323,20 @@ fn bufferStripCase(io: Io, alloc: std.mem.Allocator, cols: u16) !void {
     // window, so the count can stay equal; it must never grow.
     try std.testing.expect(uiCountText(&grid, 0, "×") <= before_close);
     try std.testing.expect(uiCountText(&grid, 0, "×") >= 1);
-    try std.testing.expect(aiFindCell(&grid, "STRIP_MARKER").?.row == 2);
+    try std.testing.expect(aiFindCell(&grid, "STRIP_MARKER").?.row == 1);
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
     // Quit cleanly; the strip change must not trap keys.
     try sess.send("\x1b");
-    _ = try sess.commandAndWaitExit(":qa!\r");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
 
 /// Kanagawa-wave strip minimum body width (§18.11). Kept local because the
 /// e2e binary cannot import the app module.
-const tabstrip_min_body: usize = 20;
+const tabstrip_min_body: usize = 14;
 
-test "ui buffer strip: 120x30 two-row tabs, underline, close hint" {
+test "ui buffer strip: 120x30 one-row tabs, marker, close hint" {
     try bufferStripCase(std.testing.io, std.testing.allocator, 120);
 }
 
@@ -22906,7 +25348,7 @@ test "ui buffer strip: 80x24 keeps the active tab fully visible" {
     try bufferStripCase(std.testing.io, std.testing.allocator, 80);
 }
 
-test "ui buffer strip: split layers share one rule row" {
+test "ui buffer strip: horizontal splits place each label above its own body" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     const tag = tmp_counter;
@@ -22940,23 +25382,19 @@ test "ui buffer strip: split layers share one rule row" {
     try gridWaitFor(&sess, &grid, "split_alpha", 5000);
     try gridSettle(&sess, &grid, 150, 3000);
 
-    // Stacked panes: two label layers, then one editor context row.
-    try std.testing.expect(aiCellIndexOf(&grid, 0, "split_") != null);
-    try std.testing.expect(aiCellIndexOf(&grid, 1, "split_") != null);
-    try uiExpectContextRow(&grid, 2, aiEditorBg());
-    // Active emphasis is on the focused pane's label layer; the other stays
-    // on the persistent band surface.
-    try std.testing.expectEqual(aiEditorBg(), uiCellBg(&grid, 1, 2));
-    try std.testing.expectEqual(aiStatusBg(), uiCellBg(&grid, 0, 2));
-    const underline = uiFgRun(&grid, 1, packRgb(0x7E, 0x9C, 0xD8));
-    try std.testing.expect(underline != null);
-    // Content starts below both layers and the context row.
-    const marker = aiFindCell(&grid, "SPLIT_MARKER") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 3), marker.row);
-    try std.testing.expectEqual(@as(usize, 0), uiCountText(&grid, 2, "─"));
+    // A horizontal split gets local headers at the top of each pane,
+    // rather than consuming two global rows before either source begins.
+    try std.testing.expect(aiCellIndexOf(&grid, 0, "split_alpha") != null);
+    try std.testing.expect(aiCellIndexOf(&grid, 15, "split_bravo") != null);
+    try std.testing.expect(rowContains(&grid, 1, "SPLIT_MARKER"));
+    try std.testing.expect(rowContains(&grid, 16, "SPLIT_MARKER"));
+    try std.testing.expect(!grid.contains("Ask agent"));
+    const marker = uiFgRun(&grid, 15, packRgb(0x7E, 0x9C, 0xD8));
+    try std.testing.expect(marker != null);
+    try std.testing.expectEqualStrings("─", aiCellText(&grid, 14, 0));
     try frame.expectNoHorizontalOverflow(&grid, grid.cols);
 
-    _ = try sess.commandAndWaitExit(":qa!\r");
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
 
 /// Build a long mock SSE stream: `chunks` content deltas at the client's 8ms
@@ -23007,7 +25445,7 @@ test "animation: streaming status pulses only while streaming; idle is stable" {
     try sess.send("\r");
     try gridWaitFor(&sess, &grid, "streaming", 6000);
 
-    const header_row = aiWorkboxHeaderRow(30);
+    const header_row = aiWorkboxHeaderRow(&grid);
     const status_col = aiCellIndexOf(&grid, header_row, "streaming") orelse {
         std.debug.print("streaming label not on the workbox header\n", .{});
         grid.dump();
@@ -23235,10 +25673,16 @@ test "file safety: saving a relative symlink preserves the link, target and mode
     try gridWaitFor(&sess, &grid, "EDIT_LINK_ORIGINAL", 5000);
     try sess.send("\x1b");
     try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    // Esc leaves Insert on the final inserted character (the underscore).
+    // Assert that position before appending the second edit after it.
+    try gridWaitPosition(&sess, &grid, 1, 4, 5000);
     try sess.send(":w\r");
     try gridWaitFor(&sess, &grid, "written:", 5000);
-    // A second save must use the newly committed baseline as well.
-    try sess.send("iAGAIN_");
+    try expectLspDisk(io, alloc, path, "EDIT_LINK_ORIGINAL\n");
+    try expectLspDisk(io, alloc, link, "EDIT_LINK_ORIGINAL\n");
+    // A second save must use the newly committed baseline as well. `a`
+    // appends after the underscore instead of inserting before it.
+    try sess.send("aAGAIN_");
     try gridWaitFor(&sess, &grid, "AGAIN_", 5000);
     try sess.send("\x1b");
     try gridWaitFor(&sess, &grid, "NORMAL", 5000);
@@ -23247,6 +25691,7 @@ test "file safety: saving a relative symlink preserves the link, target and mode
     try std.testing.expectEqual(mode_before, (try std.Io.Dir.cwd().statFile(io, path, .{})).permissions);
     const saved = try absFileText(io, alloc, path);
     defer alloc.free(saved);
+    try std.testing.expectEqualStrings("EDIT_AGAIN_LINK_ORIGINAL\n", saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, "EDIT_") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "AGAIN_") != null);
     try expectLspDisk(io, alloc, link, saved);
@@ -23282,6 +25727,105 @@ test "file safety: atomic replacement refuses normal save and permits explicit f
     try expectNoDirtyMarker(&grid);
     try expectLspDisk(io, alloc, path, "MY_BASELINE\n");
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+}
+
+test "file safety: a same-inode equal-length modification before the first edit survives normal save" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "file.txt" });
+    defer alloc.free(path);
+    try aiWriteFile(io, root, "file.txt", "INITIAL\n");
+    var sess = try Session.spawnCwd(io, &.{ oz_exe_path, path }, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "INITIAL", 8000);
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        const before = try file.stat(io);
+        try file.writePositionalAll(io, "CHANGED", 0);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = before.mtime } });
+    }
+    try sess.send("rX");
+    try gridWaitFor(&sess, &grid, "XNITIAL", 5000);
+    try sess.send(":wq\r");
+    try gridWaitFor(&sess, &grid, "file changed on disk", 5000);
+    try expectLspDisk(io, alloc, path, "CHANGED\n");
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "INITIAL", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+    try expectLspDisk(io, alloc, path, "CHANGED\n");
+}
+
+test "undo save point: quit respects undo, redo and equal-length divergent branches" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { keys: []const u8, current: []const u8, saved: []const u8, dirty: bool }{
+        .{ .keys = "xu", .current = "abc", .saved = "abc\n", .dirty = false },
+        .{ .keys = "rX:w\rrYu", .current = "Xbc", .saved = "Xbc\n", .dirty = false },
+        .{ .keys = "rX:w\ru\x12", .current = "Xbc", .saved = "Xbc\n", .dirty = false },
+        .{ .keys = "rX:w\ru", .current = "abc", .saved = "Xbc\n", .dirty = true },
+        .{ .keys = "rX:w\rurY", .current = "Ybc", .saved = "Xbc\n", .dirty = true },
+        .{ .keys = "A\x7fX\x03", .current = "abX", .saved = "abc\n", .dirty = true },
+        .{ .keys = "A\x7fc\x03", .current = "abc", .saved = "abc\n", .dirty = false },
+        .{ .keys = "rX:w\rAY\x7f\x03", .current = "Xbc", .saved = "Xbc\n", .dirty = false },
+        .{ .keys = "rXAY\x7f\x03", .current = "Xbc", .saved = "abc\n", .dirty = true },
+    };
+    for (cases) |case| {
+        var name_buf: [192:0]u8 = undefined;
+        const path = try erFixture(io, &name_buf, ".txt", "abc\n");
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var sess = try erStart(io, alloc, path, 24, 80);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 24, 80);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(case.keys);
+        try gridDrain(&sess, &grid, 200);
+        try std.testing.expect(grid.contains(case.current));
+        if (case.dirty) {
+            try sess.send(":q\r");
+            try gridWaitFor(&sess, &grid, "E37", 4000);
+            try std.testing.expect(try sess.tryWaitExit() == null);
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+        } else {
+            try expectNoDirtyMarker(&grid);
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+        }
+        try expectLspDisk(io, alloc, path, case.saved);
+    }
+}
+
+test "undo save point: undo to the initial empty scratch or new file allows a normal quit" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var name_buf: [192:0]u8 = undefined;
+    const missing = try erFixture(io, &name_buf, ".txt", "");
+    try std.Io.Dir.cwd().deleteFile(io, missing);
+    defer std.Io.Dir.cwd().deleteFile(io, missing) catch {};
+    for ([_]bool{ false, true }) |named| {
+        var sess = if (named) try erStart(io, alloc, missing, 24, 80) else try Session.spawn(io, &.{oz_exe_path});
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 24, 80);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, if (named) "[NORMAL]" else "New File", 8000);
+        try sess.send(if (named) "iNEW" else "nNEW");
+        try gridWaitFor(&sess, &grid, "NEW", 4000);
+        try sess.send("\x1b");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+        try sess.send("u");
+        try gridDrain(&sess, &grid, 200);
+        try expectNoDirtyMarker(&grid);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, missing, .{}));
 }
 
 test "safety: quit write-quit and delete protect hidden dirty buffers and workspaces" {
@@ -23805,6 +26349,10 @@ fn acpEditorScenario(mode: []const u8, dirty: bool, allow: bool) !void {
     try sess.send("hello\r");
     if (std.mem.eql(u8, mode, "permission")) {
         try gridWaitFor(&sess, &grid, "ACP permission", 5000);
+        try sess.send("add a test");
+        try gridWaitFor(&sess, &grid, "add a test", 3000);
+        try std.testing.expect(!grid.contains("PERMISSION_yes"));
+        try sess.send("\x1b[17~"); // F6 enters the visible review
         try sess.send(if (allow) "a" else "r");
         try gridWaitFor(&sess, &grid, if (allow) "PERMISSION_yes" else "PERMISSION_no", 5000);
     }
@@ -23815,6 +26363,16 @@ fn acpEditorScenario(mode: []const u8, dirty: bool, allow: bool) !void {
     } else {
         try gridWaitFor(&sess, &grid, "ACP_REPLY_1", 5000);
         try gridWaitFor(&sess, &grid, "idle", 5000);
+        if (std.mem.eql(u8, mode, "tool-progress")) {
+            var headers: usize = 0;
+            for (0..grid.rows) |row| if (rowContains(&grid, row, "Bash")) {
+                headers += 1;
+                try std.testing.expect(rowContains(&grid, row, "ok"));
+            };
+            try std.testing.expectEqual(@as(usize, 1), headers);
+            try std.testing.expect(grid.contains("PROGRESS_RESULT"));
+            try std.testing.expect(!grid.contains("[tool "));
+        }
         if (std.mem.eql(u8, mode, "normal")) {
             try sess.send("second\r");
             try gridWaitFor(&sess, &grid, "ACP_REPLY_2", 5000);
@@ -23829,6 +26387,81 @@ fn acpEditorScenario(mode: []const u8, dirty: bool, allow: bool) !void {
     try sess.send("\x1b");
     try aiWaitRailFocus(&sess, &grid, aiRailCol(120), false, 3000);
     try aiQuit(&sess);
+}
+test "ACP editor: one card survives twenty progress updates" {
+    try acpEditorScenario("tool-progress", false, false);
+}
+fn agentHistoryRestart(mode: []const u8) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const builtin = std.mem.eql(u8, mode, "builtin");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try aiWriteFile(io, root, "edit.txt", "context");
+    const script = try std.Io.Dir.cwd().realPathFileAlloc(io, "test/fixtures/acp_agent.py", a);
+    defer a.free(script);
+    const command = try std.json.Stringify.valueAlloc(a, .{ "python3", "-u", script, mode }, .{});
+    defer a.free(command);
+    const provider = if (builtin) try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root}) else try std.fmt.allocPrint(a, "OZ_ACP_COMMAND={s}", .{command});
+    defer a.free(provider);
+    const storage = try std.fmt.allocPrint(a, "OZ_AGENT_DIR={s}/agent", .{root});
+    defer a.free(storage);
+    for (0..2) |round| {
+        const response = try aiTextSse(a, if (round == 0) "FIRST_ANSWER" else "SECOND_ANSWER");
+        defer a.free(response);
+        try aiWriteFile(io, root, "stream.sse", response);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "edit.txt" }, &.{ provider, storage }, 40, 150, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 40, 150);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+        try sess.send(" a");
+        try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+        if (round == 0) {
+            if (builtin) try sess.send("/model saved-model\r");
+            try sess.send("/auto\r");
+            try sess.send("FIRST_PROMPT\r");
+            try gridWaitFor(&sess, &grid, if (builtin) "FIRST_ANSWER" else "ACP_REPLY_1", 5000);
+        } else {
+            try gridWaitFor(&sess, &grid, "FIRST_PROMPT", 5000);
+            try std.testing.expect(!grid.contains(" · auto"));
+            try gridWaitFor(&sess, &grid, if (builtin) "builtin now" else "ACP now", 5000);
+            if (builtin) try gridWaitFor(&sess, &grid, "saved-model", 5000);
+            if (std.mem.eql(u8, mode, "normal")) try gridWaitFor(&sess, &grid, "Local history restored", 5000);
+            try sess.send("\rSECOND_PROMPT\r");
+            const answer = if (builtin) "SECOND_ANSWER" else if (std.mem.eql(u8, mode, "load")) "LOADED_BACKEND" else "FRESH_BACKEND";
+            try gridWaitFor(&sess, &grid, answer, 5000);
+            try std.testing.expect(!grid.contains("HISTORY_DUPLICATE"));
+            if (builtin) {
+                const request = try aiReadFile(io, a, root, "request.json");
+                defer a.free(request);
+                for ([_][]const u8{ "FIRST_PROMPT", "FIRST_ANSWER", "SECOND_PROMPT" }) |part|
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request, part));
+            }
+        }
+        try gridWaitFor(&sess, &grid, "idle", 5000);
+        if (round == 1) {
+            try sess.send("/new\r");
+            try gridWaitFor(&sess, &grid, "thread 2", 5000);
+            try gridWaitFor(&sess, &grid, "no messages yet", 5000);
+        }
+        try sess.send("\x1b");
+        try aiWaitRailFocus(&sess, &grid, aiRailCol(150), false, 3000);
+        try aiQuit(&sess);
+    }
+}
+
+test "agent history: builtin resumes prior messages and model after process exit" {
+    try agentHistoryRestart("builtin");
+}
+test "agent history: ACP loads context and ignores replayed transcript" {
+    try agentHistoryRestart("load");
+}
+test "agent history: ACP discloses a local-only restore for a fresh backend" {
+    try agentHistoryRestart("normal");
 }
 test "ACP editor: generic command and persistent conversation" {
     try acpEditorScenario("normal", false, false);
@@ -23845,6 +26478,220 @@ test "ACP editor: external writes refresh clean buffers" {
 }
 test "ACP editor: external writes preserve dirty buffers" {
     try acpEditorScenario("edit", true, false);
+}
+
+const AcpReviewCase = enum { multi, turn_opaque, dual, opaque_request, always, long, manual, change_thread, cancel };
+
+fn acpReviewScenario(case: AcpReviewCase, rows: u16, cols: u16) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var root_buf: [128]u8 = undefined;
+    const root = if (case == .long) frame_root: {
+        const dir = try std.fmt.bufPrint(&root_buf, "/tmp/oz_acp_approval_golden_workspace_{d}x{d}_{d}", .{ cols, rows, linux.getpid() });
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        break :frame_root dir;
+    } else try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "source.txt", "REVIEW_BUFFER\n");
+    const script = try std.Io.Dir.cwd().realPathFileAlloc(io, "test/fixtures/acp_agent.py", a);
+    defer a.free(script);
+    const mode = switch (case) {
+        .multi => "permission-multi",
+        .turn_opaque => "permission-turn-opaque",
+        .dual => "permission-read",
+        .opaque_request => "permission-opaque",
+        .always => "permission-always",
+        .long => "permission-long",
+        .manual, .change_thread, .cancel => "permission-gated",
+    };
+    const argv = try std.json.Stringify.valueAlloc(a, .{ "python3", "-u", script, mode }, .{});
+    defer a.free(argv);
+    const env = try std.fmt.allocPrint(a, "OZ_ACP_COMMAND={s}", .{argv});
+    defer a.free(env);
+    const mock_env = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+    defer a.free(mock_env);
+    if (case == .dual) {
+        const args = try aiTerminalArgs(a, "printf changed > source.txt", 4000);
+        defer a.free(args);
+        const staged = try aiToolCallsSse(a, &.{.{ .id = "term", .name = "terminal", .args = args }});
+        defer a.free(staged);
+        try aiWriteFile(io, root, "stream-1.sse", staged);
+        const done = try aiTextSse(a, "NATIVE_DONE");
+        defer a.free(done);
+        try aiWriteFile(io, root, "stream-2.sse", done);
+    }
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock_env }, rows, cols, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, rows, cols);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try sess.send(" a");
+    if (case == .opaque_request) try sess.send("/auto\r");
+    try sess.send("first\r");
+    const focus = "\x1b[17~";
+    switch (case) {
+        .multi => {
+            try gridWaitFor(&sess, &grid, "Request 1.1", 5000);
+            try sess.send(focus ++ "A");
+            try gridWaitFor(&sess, &grid, "PERMISSION_yes_yes_yes", 5000);
+            try sess.send("second\r");
+            try gridWaitFor(&sess, &grid, "Request 2.1", 5000);
+            try sess.send(focus ++ "a");
+            try gridWaitFor(&sess, &grid, "Request 2.2", 5000);
+            try sess.send(focus ++ "r");
+            try gridWaitFor(&sess, &grid, "Request 2.3", 5000);
+            try sess.send(focus ++ "r");
+            try gridWaitFor(&sess, &grid, "PERMISSION_yes_no_no", 5000);
+        },
+        .dual => {
+            try gridWaitFor(&sess, &grid, "F6 ACP permission", 5000);
+            try sess.send("/new builtin\r");
+            try gridWaitFor(&sess, &grid, "thread 2", 4000);
+            try sess.send("native write\r");
+            try gridWaitFor(&sess, &grid, "[a] allow", 6000);
+            try gridWaitFor(&sess, &grid, "F6 ACP permission · thread 1", 4000);
+            const deny = aiFindCell(&grid, "[r] deny") orelse return error.TestUnexpectedResult;
+            try mouseClickAt(&sess, deny.col + 1, deny.row);
+            try gridWaitFor(&sess, &grid, "terminal · rejected", 4000);
+            try sess.send(focus);
+            try gridWaitFor(&sess, &grid, "> ACP permission · thread 1", 4000);
+            try sess.send("r");
+            try gridWaitFor(&sess, &grid, "PERMISSION_no", 4000);
+            const file = try aiReadFile(io, a, root, "source.txt");
+            defer a.free(file);
+            try std.testing.expectEqualStrings("REVIEW_BUFFER\n", file);
+        },
+        .turn_opaque => {
+            try gridWaitFor(&sess, &grid, "Request 1.1", 5000);
+            try sess.send(focus ++ "A");
+            try gridWaitFor(&sess, &grid, "No harness description", 4000);
+            try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "AUTO-TURN", 4000);
+            try sess.send(focus ++ "A");
+            try gridWaitFor(&sess, &grid, "Request 1.3", 4000);
+            try sess.send(focus ++ "r");
+            try gridWaitFor(&sess, &grid, "PERMISSION_yes_no_no", 4000);
+        },
+        .opaque_request => {
+            // The prior read-only tool update enriches display but grants no trust.
+            try gridWaitFor(&sess, &grid, "No harness description", 5000);
+            try gridWaitFor(&sess, &grid, "Command: cat settings", 5000);
+            try gridWaitFor(&sess, &grid, "Action: Inspect config", 5000);
+            try sess.send(focus ++ "A");
+            try gridWaitFor(&sess, &grid, "PERMISSION_no", 5000);
+        },
+        .always => {
+            try gridWaitFor(&sess, &grid, "single-use option", 5000);
+            try gridWaitFor(&sess, &grid, "PERMISSION_cancelled", 5000);
+        },
+        .long => {
+            try gridWaitFor(&sess, &grid, "LONG_HEAD_", 5000);
+            try sess.send("rain"); // a nonempty draft survives tab/editor detours
+            try gridWaitFor(&sess, &grid, "rain", 3000);
+            try sess.send("\tt"); // rail, Tools
+            try gridWaitFor(&sess, &grid, ">tools", 3000);
+            try gridWaitFor(&sess, &grid, "F6 ACP permission", 3000);
+            try sess.send("a");
+            try sess.send("\x1b"); // leave for editor; narrow drawer closes
+            try gridSettle(&sess, &grid, 80, 1000);
+            try sess.send(focus);
+            try gridWaitFor(&sess, &grid, "> ACP permission", 3000);
+            try gridWaitFor(&sess, &grid, "[r] reject", 3000);
+            const where = aiFindCell(&grid, "[r] reject") orelse return error.TestUnexpectedResult;
+            const banner = aiFindCell(&grid, "> ACP permission") orelse return error.TestUnexpectedResult;
+            // Crop the live PTY frame to the tab strip and sticky card.
+            // Exclude asynchronous request timers and temporary workspace paths.
+            const first = (banner.row - 1) * grid.cols;
+            const end = (where.row + 1) * grid.cols;
+            const band = .{
+                .rows = (end - first) / grid.cols,
+                .cols = grid.cols,
+                .buf = grid.buf[first * 4 .. end * 4],
+                .fg_buf = grid.fg_buf[first..end],
+                .bg_buf = grid.bg_buf[first..end],
+            };
+            const name = if (cols == 80) "ai-acp-permission-80x24" else "ai-acp-permission-120x30";
+            const path = try std.fmt.allocPrint(a, "test/golden/{s}.txt", .{name});
+            defer a.free(path);
+            try golden.check(io, a, &band, name, path);
+            try sess.send("jjjj");
+            try gridSettle(&sess, &grid, 80, 1000);
+            const still = aiFindCell(&grid, "[r] reject") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(where, still);
+            try frame.expectNoHorizontalOverflow(&grid, cols);
+            try sess.send("\x1b"); // leave review without deciding
+            try gridSettle(&sess, &grid, 80, 1000);
+            try sess.send(focus);
+            try gridWaitFor(&sess, &grid, "[r] reject", 3000);
+            if (cols == 80) {
+                const button = aiFindCell(&grid, "[r] reject") orelse return error.TestUnexpectedResult;
+                try mouseClickAt(&sess, button.col + 2, button.row);
+            } else {
+                const button = aiFindCell(&grid, "[r] reject") orelse return error.TestUnexpectedResult;
+                try sess.send(" j");
+                try gridWaitFor(&sess, &grid, "HINTS ·", 5000);
+                const n = hintLabelLenFor(hintTargetCount(&grid) orelse return error.TestUnexpectedResult);
+                var label_buf: [3]u8 = undefined;
+                const label = hintLabelAt(&grid, &label_buf, button.row, button.col, n);
+                try std.testing.expectEqual(n, label.len);
+                try sess.send(label);
+            }
+            // Ctrl-w a reopens the drawer and Enter attaches to chat.
+            try sess.send("\x17a\r");
+            try gridWaitFor(&sess, &grid, "rain", 4000);
+            try gridWaitFor(&sess, &grid, "PERMISSION_no", 4000);
+            try gridWaitFor(&sess, &grid, "REVIEW_BUFFER", 4000);
+        },
+        .manual, .change_thread, .cancel => {
+            try gridWaitFor(&sess, &grid, "Request 1.1", 5000);
+            try sess.send(focus ++ "A");
+            try gridWaitFor(&sess, &grid, "GATED", 5000);
+            try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "AUTO-TURN", 4000);
+            if (case == .cancel) {
+                try sess.send("\x17h");
+                try gridSettle(&sess, &grid, 80, 1000);
+                try sess.send("\x03");
+                try gridWaitFor(&sess, &grid, "cancelled", 4000);
+                try sess.send("\x17a\rretry\r");
+                try gridWaitFor(&sess, &grid, "Request 1.1", 4000);
+                try gridWaitFor(&sess, &grid, "F6 ACP permission", 4000);
+            } else {
+                try sess.send(if (case == .manual) "/manual\r" else "/new\r");
+                if (case == .manual) try gridWaitFor(&sess, &grid, "approvals: manual", 4000) else try gridWaitFor(&sess, &grid, "thread 2", 4000);
+                try aiWriteFile(io, root, "release", "release");
+                try gridWaitFor(&sess, &grid, "F6 ACP permission", 5000);
+                try sess.send(focus);
+                try gridWaitFor(&sess, &grid, "Request 1.2", 5000);
+                try sess.send("r");
+                try gridWaitFor(&sess, &grid, "Request 1.3", 5000);
+                try sess.send(focus ++ "r");
+                try gridWaitFor(&sess, &grid, "PERMISSION_yes_no_no", 5000);
+            }
+        },
+    }
+}
+
+test "ACP review: scoped approvals and single-use responses across turns" {
+    try acpReviewScenario(.multi, 30, 120);
+}
+test "ACP review: opaque tool updates are display-only and offer no turn trust" {
+    try acpReviewScenario(.opaque_request, 30, 120);
+    try acpReviewScenario(.turn_opaque, 30, 120);
+}
+test "ACP review: a visible native terminal decision keeps its own target" {
+    try acpReviewScenario(.dual, 30, 120);
+}
+test "ACP review: always-only harness explains cancellation" {
+    try acpReviewScenario(.always, 30, 120);
+}
+test "ACP review golden: 120x30 and 80x24 frames keep actions visible and focus explicit" {
+    try acpReviewScenario(.long, 30, 120);
+    try acpReviewScenario(.long, 24, 80);
+}
+test "ACP review: manual, cancellation and changing the active thread revoke the grant" {
+    try acpReviewScenario(.manual, 30, 120);
+    try acpReviewScenario(.change_thread, 30, 120);
+    try acpReviewScenario(.cancel, 30, 120);
 }
 
 test "ACP editor: unchanged disk does not conflict with local edits" {
@@ -23875,7 +26722,9 @@ test "regression wrap: inserted tail and cursor stay together past row and viewp
     defer a.free(prefix);
     @memset(prefix, 'x');
     try sess.send(prefix);
-    try gridWaitFor(&sess, &grid, "col 78", 5000);
+    var boundary_buf: [32]u8 = undefined;
+    const boundary = try std.fmt.bufPrint(&boundary_buf, "col {d}", .{cw});
+    try gridWaitFor(&sess, &grid, boundary, 5000);
     try std.testing.expectEqual(first_row + 1, grid.row);
     try std.testing.expectEqual(gutter, grid.col);
     try sess.send("TAIL");
@@ -23892,7 +26741,7 @@ test "regression wrap: inserted tail and cursor stay together past row and viewp
     try std.testing.expect(grid.row < grid.rows - 1);
     try std.testing.expect(rowContains(&grid, grid.row, "END"));
     try sess.send("\x1b");
-    std.Io.sleep(io, .fromMilliseconds(100), .real) catch {};
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
     const saved = try absFileText(io, a, path);
     defer a.free(saved);
@@ -24085,12 +26934,12 @@ test "diagnostic UI: inline priority, full float scrolling, cursor movement and 
     try gridWaitFor(&sess, &grid, "NORMAL", 8000);
     // No keypress is required, and the later foreign-file notification must
     // not erase this file's diagnostics. Error wins over an earlier warning.
-    try gridWaitRowContains(&sess, &grid, 2, "unused function parameter", 8000);
+    try gridWaitRowContains(&sess, &grid, 1, "unused function parameter", 8000);
     // The status line reports the real severities from this server (one of
     // each), not a fabricated zero and not a guessed total.
     try gridWaitFor(&sess, &grid, "E1 W1 I1", 5000);
     try std.testing.expect(!grid.contains("FOREIGN_DIAG"));
-    try std.testing.expect(rowContains(&grid, 2, "+1"));
+    try std.testing.expect(rowContains(&grid, 1, "+1"));
     try std.testing.expect(!grid.contains("[gl]"));
     try gridWaitFor(&sess, &grid, ": i32", 5000);
     const row = grid.row;
@@ -24106,12 +26955,12 @@ test "diagnostic UI: inline priority, full float scrolling, cursor movement and 
     try sess.send("\x1b");
     try gridWaitGone(&sess, &grid, "Diagnostics (2)", 5000);
     try sess.send("j");
-    try gridWaitRowContains(&sess, &grid, 3, "SPANNING_NOTE", 5000);
+    try gridWaitRowContains(&sess, &grid, 2, "SPANNING_NOTE", 5000);
     try gridWaitGone(&sess, &grid, "unused function parameter", 5000);
     try sess.send("2j");
     try gridWaitGone(&sess, &grid, "SPANNING_NOTE", 5000);
     try sess.send("gg");
-    try gridWaitRowContains(&sess, &grid, 2, "unused function parameter", 5000);
+    try gridWaitRowContains(&sess, &grid, 1, "unused function parameter", 5000);
     try sess.send("gl");
     try gridWaitFor(&sess, &grid, "Diagnostics (2)", 5000);
     try sess.send("ix");
@@ -24230,7 +27079,7 @@ test "diagnostic UI: edits invalidate ranges and reject stale and future publica
     // The server deliberately sends no diagnostic response to the first
     // edit. A normal-mode edit must still remove its old range immediately.
     try sess.send("x");
-    try gridWaitRowContains(&sess, &grid, 2, "onst", 5000);
+    try gridWaitRowContains(&sess, &grid, 1, "onst", 5000);
     try gridWaitGone(&sess, &grid, "mock error", 5000);
     try sess.send("gl");
     try gridWaitFor(&sess, &grid, "no diagnostics on this line", 5000);
@@ -24276,13 +27125,20 @@ test "diagnostic UI: real ZLS matches source, fixes and line movement" {
     defer grid.deinit(a);
     try gridWaitFor(&sess, &grid, "NORMAL", 8000);
     // The actual server diagnoses the unused parameter, not the function.
+    try gridWaitFor(&sess, &grid, "aaa: usize", 5000);
+    const parameter_row = (aiFindCellFrom(&grid, "aaa: usize", 0) orelse return error.TestUnexpectedResult).row;
     try sess.send("ggj");
-    try gridWaitRowContains(&sess, &grid, 3, "unused function parameter", 30000);
+    try gridWaitRowContains(&sess, &grid, parameter_row, "unused function parameter", 30000);
     try expectDiagnosticUnderline(&grid, "aaa", 3, packRgb(0xE8, 0x24, 0x24));
     const parameter = aiFindCellFrom(&grid, "aaa: usize", 0).?;
     try std.testing.expectEqual(@as(u8, 0), frame.cellUnderlineStyle(&grid, parameter.row, parameter.col + 3));
     const function = aiFindCellFrom(&grid, "peek", 0).?;
-    try std.testing.expectEqual(@as(u8, 0), frame.cellUnderlineStyle(&grid, function.row, function.col));
+    // The real diagnostic belongs to aaa. The focused function header has
+    // its own quiet, straight scope rule; it must never borrow the error's
+    // red curly style. Check both roles explicitly instead of requiring
+    // every non-diagnostic cell to have no underline at all.
+    try std.testing.expectEqual(@as(u8, 1), frame.cellUnderlineStyle(&grid, function.row, function.col));
+    try std.testing.expectEqual(scope_ul, frame.cellUl(&grid, function.row, function.col));
     try sess.send("gl");
     try gridWaitFor(&sess, &grid, "Diagnostics (1)", 5000);
     try gridWaitFor(&sess, &grid, "Error: unused function parameter", 5000);
@@ -24293,7 +27149,7 @@ test "diagnostic UI: real ZLS matches source, fixes and line movement" {
     try sess.send("0w3xi_\x1b");
     try gridWaitFor(&sess, &grid, "NORMAL", 5000);
     try gridDrain(&sess, &grid, 1000);
-    try std.testing.expect(rowContains(&grid, 3, "_: usize"));
+    try std.testing.expect(rowContains(&grid, parameter_row, "_: usize"));
     try std.testing.expect(!grid.contains("unused function parameter"));
     const ignored_parameter = aiFindCellFrom(&grid, "_: usize", 0).?;
     try std.testing.expectEqual(@as(u8, 0), frame.cellUnderlineStyle(&grid, ignored_parameter.row, ignored_parameter.col));
@@ -24303,7 +27159,7 @@ test "diagnostic UI: real ZLS matches source, fixes and line movement" {
     // publish it at the new source line, never leave it on the old line.
     try sess.send("0wxiaaa\x1b");
     try gridWaitFor(&sess, &grid, "NORMAL", 5000);
-    try gridWaitRowContains(&sess, &grid, 3, "unused function parameter", 10000);
+    try gridWaitRowContains(&sess, &grid, parameter_row, "unused function parameter", 10000);
     try sess.send("ggO// 中文 😀\x1b");
     try gridWaitFor(&sess, &grid, "NORMAL", 5000);
     try gridDrain(&sess, &grid, 500);
@@ -24311,8 +27167,8 @@ test "diagnostic UI: real ZLS matches source, fixes and line movement" {
     try gridDrain(&sess, &grid, 500);
     try std.testing.expect(!grid.contains("unused function parameter"));
     try sess.send("j");
-    try gridWaitRowContains(&sess, &grid, 4, "aaa: usize", 5000);
-    try gridWaitRowContains(&sess, &grid, 4, "unused function parameter", 10000);
+    try gridWaitRowContains(&sess, &grid, parameter_row + 1, "aaa: usize", 5000);
+    try gridWaitRowContains(&sess, &grid, parameter_row + 1, "unused function parameter", 10000);
     try expectDiagnosticUnderline(&grid, "aaa", 3, packRgb(0xE8, 0x24, 0x24));
     try sess.send("gl");
     try gridWaitFor(&sess, &grid, "Error: unused function parameter", 5000);
@@ -24966,7 +27822,342 @@ test "search: match/current backgrounds are role-based; selection wins and :noh 
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
 
-test "style observation: scope emphasis no longer paints a full-line underline" {
+/// Cell column of the `nth` (0-based) whole-cell occurrence of `needle` on
+/// screen row `row`, or null. Whole-cell matching keeps wide CJK glyphs and
+/// Nerd Font icons from shifting the byte/cell correspondence, and lets a
+/// split screen that renders the same line twice be addressed by occurrence.
+fn nthCellIndexOf(grid: *Grid, row: usize, needle: []const u8, nth: usize) ?usize {
+    var found: usize = 0;
+    var c: usize = 0;
+    while (c < grid.cols) : (c += 1) {
+        var bi: usize = 0;
+        var cc: usize = c;
+        while (bi < needle.len and cc < grid.cols) {
+            const t = frame.cellText(grid, row, cc);
+            if (t.len == 0) break;
+            if (!std.mem.startsWith(u8, needle[bi..], t)) break;
+            bi += t.len;
+            cc += 1;
+        }
+        if (bi == needle.len) {
+            if (found == nth) return c;
+            found += 1;
+            c = cc - 1; // skip the match, so overlapping starts count once
+        }
+    }
+    return null;
+}
+
+/// Assert that `cells` cells from `start` carry the single scope underline
+/// (SGR 4:1) in `color` — the visual contract for the active scope header:
+/// only source cells, never the gutter/inlay/padding.
+fn expectScopeUnderline(grid: *Grid, row: usize, start: usize, cells: usize, color: u32) !void {
+    for (0..cells) |i| {
+        if (frame.cellUnderlineStyle(grid, row, start + i) != 1 or frame.cellUl(grid, row, start + i) != color) {
+            std.debug.print("scope underline mismatch at ({d},{d}): style={d} ul=#{x:0>6}\n", .{
+                row, start + i, frame.cellUnderlineStyle(grid, row, start + i), frame.cellUl(grid, row, start + i),
+            });
+            grid.dump();
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn expectNoScopeUnderline(grid: *Grid, row: usize, start: usize, cells: usize) !void {
+    for (0..cells) |i| {
+        if (frame.cellUnderlineStyle(grid, row, start + i) != 0) {
+            std.debug.print("unexpected underline at ({d},{d}) text=\"{s}\"\n", .{
+                row, start + i, frame.cellText(grid, row, start + i),
+            });
+            grid.dump();
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// theme.scopeFg(kanagawa-wave): blend(fg_dim, accent_alt, 40) brightened to
+/// legibleVirtual's 3:1 floor — a quiet themed rule, never a diagnostic tint.
+const scope_ul = packRgb(148, 155, 160);
+
+test "indent: scope range emphasis marks only the focused header's source cells" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var name_buf: [160:0]u8 = undefined;
+    const name = try bufPrintZ(&name_buf, "/tmp/oz_e2e_{d}_{d}scope.zig", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "fn f() void {\n    if (x) {\n        y();\n    }\n    g();\n}\n");
+    }
+    var sess = try Session.spawnEnv(io, &.{ oz_exe_path, name }, &.{});
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try gridWaitFor(&sess, &grid, "fn f() void", 5000);
+    try gridDrain(&sess, &grid, 700); // let the scope spread settle
+
+    // Line 0 is the scope header when the cursor is on the declaration. The
+    // underline covers exactly "fn f() void {" (14 source cells) from the
+    // first content cell: no gutter cell, no whitespace padding to the right.
+    const fn_row = findRow(&grid, "fn f() void {") orelse return error.TestUnexpectedResult;
+    const fn_col = aiCellIndexOf(&grid, fn_row, "fn f() void {") orelse return error.TestUnexpectedResult;
+    try expectScopeUnderline(&grid, fn_row, fn_col, 13, scope_ul);
+    try expectNoScopeUnderline(&grid, fn_row, 0, fn_col); // gutter
+    try expectNoScopeUnderline(&grid, fn_row, fn_col + 13, 20); // EOL padding
+    // The label/context strip is chrome, not the reading surface.
+    var c: usize = 0;
+    while (c < grid.cols) : (c += 1) {
+        try std.testing.expect(!frame.cellUnderlined(&grid, 0, c));
+    }
+
+    // Entering the nested if-block moves the header to line 1: the old rule
+    // is gone and the new one starts at the block's structural indent (4
+    // cells), so the guide cells themselves stay un-underlined.
+    try sess.send("2j");
+    try gridDrain(&sess, &grid, 500);
+    const if_row = findRow(&grid, "if (x) {") orelse return error.TestUnexpectedResult;
+    const if_col = aiCellIndexOf(&grid, if_row, "if (x) {") orelse return error.TestUnexpectedResult;
+    try expectScopeUnderline(&grid, if_row, if_col, 8, scope_ul);
+    try expectNoScopeUnderline(&grid, if_row, if_col - 4, 4);
+    try expectNoScopeUnderline(&grid, fn_row, 0, grid.cols);
+
+    // Leaving the nested block restores the fn body's own header line.
+    try sess.send("2j");
+    try gridDrain(&sess, &grid, 500);
+    try expectScopeUnderline(&grid, fn_row, fn_col, 13, scope_ul);
+    try expectNoScopeUnderline(&grid, if_row, 0, grid.cols);
+
+    // Selection keeps its background and syntax-fg cells; the emphasis is
+    // only the SGR underline bit.
+    try sess.send("ggV");
+    try gridWaitFor(&sess, &grid, "[VISUAL]", 3000);
+    try gridDrain(&sess, &grid, 300);
+    const sel_bg = packRgb(0x2D, 0x4F, 0x67);
+    for (0..13) |i| {
+        try frame.expectCellBg(&grid, fn_row, fn_col + i, sel_bg);
+        try expectScopeUnderline(&grid, fn_row, fn_col + i, 1, scope_ul);
+    }
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+
+    // Split panes show the same buffer twice. Only the window that owns the
+    // keyboard carries the rule; focusing the other pane moves it without
+    // leaving a stale line behind in the first.
+    try sess.send(":vs\r");
+    try gridDrain(&sess, &grid, 600);
+    var left: ?usize = null;
+    var right: ?usize = null;
+    var tries: usize = 0;
+    while (tries < 10 and (left == null or right == null)) : (tries += 1) {
+        left = nthCellIndexOf(&grid, fn_row, "fn f() void {", 0);
+        right = nthCellIndexOf(&grid, fn_row, "fn f() void {", 1);
+        if (left == null or right == null) try gridDrain(&sess, &grid, 200);
+    }
+    const lcol = left orelse return error.TestUnexpectedResult;
+    const rcol = right orelse return error.TestUnexpectedResult;
+    try std.testing.expect(lcol + 13 <= rcol); // distinct panes, no bleed
+    try expectNoScopeUnderline(&grid, fn_row, lcol, 13);
+    try expectScopeUnderline(&grid, fn_row, rcol, 13, scope_ul);
+
+    try sess.send("\x17h");
+    try gridDrain(&sess, &grid, 400);
+    try expectScopeUnderline(&grid, fn_row, lcol, 13, scope_ul);
+    try expectNoScopeUnderline(&grid, fn_row, rcol, 13);
+
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "indent: scope underline follows soft wrap, CJK and tab indentation" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var name_buf: [160:0]u8 = undefined;
+    const name = try bufPrintZ(&name_buf, "/tmp/oz_e2e_{d}_{d}scopewrap.zig", .{ linux.getpid(), tmp_counter });
+    tmp_counter += 1;
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        // The header is 96 display cells (CJK is double width) at 80 columns,
+        // so it wraps onto a second screen row. The nested block is indented
+        // with a real tab to prove the rule starts after structural indent.
+        try f.writeStreamingAll(io, "fn 中文函数_very_long_scope_header_name_that_definitely_wraps_past_eighty_columns(a: i32) void {\n" ++
+            "\tif (x) {\n\t\ty();\n\t}\n}\n");
+    }
+    var sess = try Session.spawnEnv(io, &.{ oz_exe_path, name }, &.{});
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try gridWaitFor(&sess, &grid, "fn 中文函数", 5000);
+    try gridDrain(&sess, &grid, 700);
+
+    // First wrapped row: the source continues, so every content cell carries
+    // the rule (the two-cell CJK glyph included). The gutter stays clean.
+    const first_row = findRow(&grid, "fn 中文函数") orelse return error.TestUnexpectedResult;
+    const first_col = aiCellIndexOf(&grid, first_row, "fn 中文函数") orelse return error.TestUnexpectedResult;
+    const gutter = first_col; // 2 cells for this file's line count
+    var c: usize = gutter;
+    while (c < grid.cols) : (c += 1) {
+        try expectScopeUnderline(&grid, first_row, c, 1, scope_ul);
+    }
+    try expectNoScopeUnderline(&grid, first_row, 0, gutter);
+    // A wide glyph takes two cells and BOTH are underlined: find the CJK
+    // glyph cell and assert the pair.
+    const cjk_col = aiCellIndexOf(&grid, first_row, "中") orelse return error.TestUnexpectedResult;
+    try expectScopeUnderline(&grid, first_row, cjk_col, 2, scope_ul);
+
+    // Second wrapped row: the rule stops at the last source `{`; the row
+    // padding after the source is not decorated.
+    const tail_row = findRow(&grid, "void {") orelse return error.TestUnexpectedResult;
+    const tail_col = aiCellIndexOf(&grid, tail_row, "void {") orelse return error.TestUnexpectedResult;
+    try expectScopeUnderline(&grid, tail_row, gutter, tail_col - gutter + 6, scope_ul);
+    try expectNoScopeUnderline(&grid, tail_row, tail_col + 6, 20);
+    try expectNoScopeUnderline(&grid, tail_row, 0, gutter);
+
+    // Moving into the tab-indented if body makes that first line the header:
+    // the four expanded indent cells are guides, not source, so they are not
+    // underlined; "if (x) {" is.
+    try sess.send("2j");
+    try gridDrain(&sess, &grid, 500);
+    const if_row = findRow(&grid, "if (x) {") orelse return error.TestUnexpectedResult;
+    const if_col = aiCellIndexOf(&grid, if_row, "if (x) {") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(gutter + 4, if_col);
+    try expectNoScopeUnderline(&grid, if_row, gutter, 4);
+    try expectScopeUnderline(&grid, if_row, if_col, 8, scope_ul);
+    try expectNoScopeUnderline(&grid, first_row, 0, grid.cols);
+
+    // Narrow split panes: each pane clips its own line; only the focused
+    // pane's header carries the rule.
+    try sess.send(":vs\r");
+    try gridDrain(&sess, &grid, 600);
+    // Narrower panes wrap line 0 onto one more row, so line 1 moves down;
+    // locate it again in the split frame instead of reusing the old row.
+    const split_if_row = findRow(&grid, "if (x) {") orelse return error.TestUnexpectedResult;
+    const left = nthCellIndexOf(&grid, split_if_row, "if (x) {", 0) orelse return error.TestUnexpectedResult;
+    const right = nthCellIndexOf(&grid, split_if_row, "if (x) {", 1) orelse return error.TestUnexpectedResult;
+    try expectNoScopeUnderline(&grid, split_if_row, left, 8);
+    try expectScopeUnderline(&grid, split_if_row, right, 8, scope_ul);
+
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "indent: diagnostics and inlay hints win over the scope underline" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const mock = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/mock_lsp", a);
+    defer a.free(mock);
+    const lsp_env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(lsp_env);
+
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    // Line 1 is a real multi-line function header. The mock's fixed range
+    // puts RANGE_WARNING at UTF-16 10..17 on that line, exactly over
+    // `missing`. Line 0 keeps the mock's default line-0 inlay hint out of
+    // the scope header, so the two sessions test the two virtual text kinds
+    // independently.
+    try aiWriteFile(io, root, "diag_scope.zig", "const inlay = 0;\nfn f() {  missing;\n    x();\n}\nconst top = 1;\n");
+    var path_buf: [220:0]u8 = undefined;
+    const path = try bufPrintZ(&path_buf, "{s}/diag_scope.zig", .{root});
+    {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{ lsp_env, "OZ_MOCK_SCRIPT=diagnostic_underlines" }, 24, 100, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, 100);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send("j"); // line 1: the fn declaration is the scope header
+        try gridWaitFor(&sess, &grid, "RANGE_WARNING", 8000);
+        try gridDrain(&sess, &grid, 400);
+        const row = findRow(&grid, "fn f() {") orelse return error.TestUnexpectedResult;
+        const col = aiCellIndexOf(&grid, row, "fn f() {") orelse return error.TestUnexpectedResult;
+        const missing_col = aiCellIndexOf(&grid, row, "missing") orelse return error.TestUnexpectedResult;
+        // Wait for the diagnostic range decoration to land (LSP is async).
+        var waited: i32 = 0;
+        while (frame.cellUnderlineStyle(&grid, row, missing_col) != 3) {
+            const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 200);
+            if (n > 0) {
+                sess.used += n;
+                grid.feed(sess.out[sess.used - n .. sess.used]);
+            } else {
+                waited += 200;
+                if (waited >= 5000) break;
+            }
+        }
+        if (frame.cellUnderlineStyle(&grid, row, missing_col) != 3) {
+            std.debug.print("diagnostic underline never landed on line1\n", .{});
+            grid.dump();
+            return error.TestUnexpectedResult;
+        }
+        // The warning's yellow curly underline beats the plain scope rule on
+        // all seven `missing` cells; syntax fg stays.
+        for (0..7) |i| {
+            try std.testing.expectEqual(@as(u8, 3), frame.cellUnderlineStyle(&grid, row, missing_col + i));
+            try std.testing.expectEqual(packRgb(0xFF, 0x9E, 0x3B), frame.cellUl(&grid, row, missing_col + i));
+        }
+        // Header cells the diagnostic does not cover keep the restrained
+        // single scope rule, including the structural spaces before `missing`.
+        try expectScopeUnderline(&grid, row, col, 10, scope_ul);
+        try expectScopeUnderline(&grid, row, missing_col + 7, 1, scope_ul); // ';'
+        // The end-of-line diagnostic message is virtual text: no scope rule.
+        const msg_col = aiCellIndexOf(&grid, row, "RANGE_WARNING") orelse return error.TestUnexpectedResult;
+        try expectNoScopeUnderline(&grid, row, msg_col, 13);
+        // Gutter cells (line number + severity mark) never take the rule.
+        try expectNoScopeUnderline(&grid, row, 0, col);
+
+        // Top-level code has no enclosing block: moving there removes the
+        // scope rule entirely (invalidation leaves no stale underline).
+        try sess.send("G");
+        try gridDrain(&sess, &grid, 600);
+        var r: usize = 2;
+        while (r + 1 < grid.rows) : (r += 1) {
+            var cc: usize = 0;
+            while (cc < grid.cols) : (cc += 1) {
+                if (frame.cellUnderlineStyle(&grid, r, cc) == 1) {
+                    std.debug.print("stale scope underline at ({d},{d})\n", .{ r, cc });
+                    grid.dump();
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+        // Returning to the function restores it.
+        try sess.send("ggj");
+        try gridDrain(&sess, &grid, 600);
+        try expectScopeUnderline(&grid, row, col, 10, scope_ul);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+
+    // Inlay hint spliced into the header: the hint is virtual, so it never
+    // takes the scope underline; source cells on both sides keep it.
+    try aiWriteFile(io, root, "inlay_scope.zig", "fn f() void {\n    x();\n}\n");
+    var ipath_buf: [220:0]u8 = undefined;
+    const ipath = try bufPrintZ(&ipath_buf, "{s}/inlay_scope.zig", .{root});
+    {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, ipath }, &.{ lsp_env, "OZ_MOCK_SCRIPT=inlay_param" }, 24, 100, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, 100);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, ": usize", 8000);
+        try gridDrain(&sess, &grid, 400);
+        const row = findRow(&grid, "fn") orelse return error.TestUnexpectedResult;
+        const fn_col = aiCellIndexOf(&grid, row, "fn") orelse return error.TestUnexpectedResult;
+        const hint_col = aiCellIndexOf(&grid, row, ": usize") orelse return error.TestUnexpectedResult;
+        try expectScopeUnderline(&grid, row, fn_col, 2, scope_ul); // "fn"
+        try expectNoScopeUnderline(&grid, row, hint_col, 7); // ": usize"
+        const rest_col = aiCellIndexOf(&grid, row, "f() void {") orelse return error.TestUnexpectedResult;
+        try expectScopeUnderline(&grid, row, rest_col, 10, scope_ul);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "style observation: scope emphasis is opt-out and never paints virtual text" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var name_buf: [160:0]u8 = undefined;
@@ -24978,7 +28169,7 @@ test "style observation: scope emphasis no longer paints a full-line underline" 
         defer f.close(io);
         try f.writeStreamingAll(io, "fn f() void {\n    if (x) {\n        y();\n    }\n}\n");
     }
-    var sess = try Session.spawnEnv(io, &.{ oz_exe_path, name }, &.{});
+    var sess = try Session.spawnEnv(io, &.{ oz_exe_path, name }, &.{"OZ_NO_SCOPE_UNDERLINE=1"});
     defer sess.close();
     defer killPid(sess.pid);
     var grid = try Grid.initSizedCols(a, 24, 80);
@@ -24986,7 +28177,7 @@ test "style observation: scope emphasis no longer paints a full-line underline" 
     try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
     try gridWaitFor(&sess, &grid, "fn f() void", 5000);
     try gridDrain(&sess, &grid, 700); // let the scope spread settle
-    var r: usize = 1; // skip the tab strip (its chrome may underline)
+    var r: usize = 2; // skip the label + context strip (its chrome may underline)
     while (r + 1 < grid.rows) : (r += 1) {
         var c: usize = 0;
         while (c < grid.cols) : (c += 1) {
@@ -24997,7 +28188,8 @@ test "style observation: scope emphasis no longer paints a full-line underline" 
             }
         }
     }
-    // The scope guide color still identifies the active scope.
+    // The opt-out only drops the horizontal rule; the scope guide color still
+    // identifies the active scope.
     try std.testing.expect(grid.containsFg("│", packRgb(0xE0, 0x6C, 0x75)));
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
@@ -25086,18 +28278,20 @@ test "completion layout: bottom edge and resize round-trip keep both boxes insid
     try gridWaitFor(&fx.sess, &grid, "ArrayList", 8000);
     try gridSettle(&fx.sess, &grid, 100, 3000);
     try frame.expectNoHorizontalOverflow(&grid, 80);
-    // At 20 rows the menu flips above the bottom-edge cursor; the docs pane
-    // has no admissible rectangle and is omitted instead of overlapping.
-    try std.testing.expect(!grid.contains("A contiguous"));
+    // At 80 columns the joint budget now reserves a right-hand explanation
+    // even above a bottom-edge caret; both boxes stop before the caret row.
+    try gridWaitFor(&fx.sess, &grid, "A contiguous", 5000);
+    try expectAdjacentCompletionPanels(&grid);
     try std.testing.expect(glyphCol(&grid, 0, "╭", 0) == null);
     const boxes = try countPopupBoxes(&grid);
     try std.testing.expect(boxes >= 1);
 
     // Grow: menu/docs re-plan side-by-side; no old border or out-of-pane
-    // cell may survive. Shrink again: docs disappear cleanly, menu remains.
+    // cell may survive. At 40 columns docs disappear; returning to 80 restores them.
     for ([_]struct { rows: u16, cols: u16, docs: bool }{
         .{ .rows = 30, .cols = 120, .docs = true },
-        .{ .rows = 20, .cols = 80, .docs = false },
+        .{ .rows = 20, .cols = 40, .docs = false },
+        .{ .rows = 20, .cols = 80, .docs = true },
     }) |shape| {
         const size = Winsize{ .ws_row = shape.rows, .ws_col = shape.cols, .ws_xpixel = shape.cols * 10, .ws_ypixel = shape.rows * 20 };
         _ = linux.ioctl(fx.sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
@@ -25367,6 +28561,27 @@ fn waitBarrierMarker(io: Io, a: std.mem.Allocator, root: []const u8, name: []con
     return error.TestUnexpectedResult;
 }
 
+/// Barrier for the held-signature subcases below: the LSP barrier fires as
+/// soon as the app sends the request, which can be before the app has
+/// rendered the Insert frame for the "A(" that triggered it. Without this
+/// wait the grid can still show the stale `[NORMAL]` from before "A(", so
+/// the post-Escape `gridWaitFor("[NORMAL]")` returns immediately. The
+/// following `:` then arrives while Escape is still unconsumed and vaxis
+/// parses the pair as Alt+`:` -- the app stays in Insert and the command is
+/// typed into the buffer (the CI failure typed `:e other.zig` into the
+/// document). Seeing the Insert frame first makes the Normal wait meaningful.
+fn awaitInsertFrame(sess: *Session, grid: *Grid) !void {
+    try gridWaitFor(sess, grid, "[INSERT]", 3000);
+}
+
+/// Check the real terminal caret against the source row, independently of
+/// the status-line column. These fixtures use an ASCII source spelling.
+fn expectSignatureSourceCaret(grid: *Grid, source: []const u8, offset: usize) !void {
+    const cell = aiFindCellFrom(grid, source, 2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(cell.row, grid.row);
+    try std.testing.expectEqual(cell.col + offset, grid.col);
+}
+
 test "signature lifecycle: stale signature is gone before the new completion" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -25377,13 +28592,18 @@ test "signature lifecycle: stale signature is gone before the new completion" {
     try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
     try fx.sess.send("A(");
     try gridWaitFor(&fx.sess, &grid, "SIG_A", 8000);
+    try expectSignatureSourceCaret(&grid, "stdin()", 6);
     try fx.sess.send("\x1b");
     try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
-    try fx.sess.send("a.");
+    // Escape converts the gap before ')' to the preceding '(' character.
+    // Append at EOL explicitly: `a.` here would type inside the empty call.
+    try expectSignatureSourceCaret(&grid, "stdin()", 5);
+    try fx.sess.send("A.");
     try gridWaitFor(&fx.sess, &grid, "stat", 8000);
     try gridWaitFor(&fx.sess, &grid, "STAT_DOC", 5000);
     try gridWaitGone(&fx.sess, &grid, "SIG_A", 3000);
     try gridWaitFor(&fx.sess, &grid, "[INSERT]", 3000);
+    try expectSignatureSourceCaret(&grid, "stdin()", 8);
     // The menu's own border and the first selected explanation are visible,
     // not covered by the old signature float.
     try std.testing.expect(grid.contains("fn stat() void"));
@@ -25474,6 +28694,7 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try fx.sess.send("x");
         try releaseSignatureA(io, fx.root);
         try waitBarrierMarker(io, a, fx.root, "response-A", 6000);
@@ -25492,6 +28713,7 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
         try releaseSignatureA(io, fx.root);
@@ -25510,6 +28732,7 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
         try fx.sess.send(":e other.zig\r");
@@ -25529,6 +28752,7 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try sendMouseButton(&fx.sess, 8, 4, 0, false);
         try sendMouseButton(&fx.sess, 8, 4, 0, true);
         try gridDrain(&fx.sess, &grid, 200);
@@ -25536,7 +28760,11 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try waitBarrierMarker(io, a, fx.root, "response-A", 6000);
         try gridDrain(&fx.sess, &grid, 300);
         try std.testing.expect(!grid.contains("SIG_A"));
-        try fx.sess.send("\x1b");
+        // The click itself finalizes the Insert session
+        // (prepareMouseAction exits insert), so the visible [NORMAL] frame is
+        // the click's barrier. Sending a redundant Escape here would race the
+        // following ':' and pair with it as Alt+':' if the app has not
+        // consumed it yet, leaving the quit command untyped.
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
         try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
     }
@@ -25549,6 +28777,7 @@ test "signature lifecycle: delayed response after typing, escape, buffer and mou
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
         try fx.sess.send(":vs\r");
@@ -25652,7 +28881,7 @@ test "signature lifecycle: focus leaving the editor invalidates displayed hints"
         try fx.sess.send("gs");
         try gridWaitFor(&fx.sess, &grid, "SIG_A", 8000);
         try fx.sess.send(" e");
-        try gridWaitFor(&fx.sess, &grid, "╭─ OZ", 5000);
+        try gridWaitFor(&fx.sess, &grid, "Files", 5000);
         try gridWaitGone(&fx.sess, &grid, "SIG_A", 3000);
         // Returning to the editor must not resurrect the old float.
         try fx.sess.send("\x1b");
@@ -25713,7 +28942,7 @@ test "signature lifecycle: focus transitions reject pending responses" {
         try fx.sess.send("gs");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
         try fx.sess.send(" e");
-        try gridWaitFor(&fx.sess, &grid, "╭─ OZ", 5000);
+        try gridWaitFor(&fx.sess, &grid, "Files", 5000);
         try releaseSignatureA(io, fx.root);
         try waitBarrierMarker(io, a, fx.root, "response-A", 6000);
         try gridDrain(&fx.sess, &grid, 300);
@@ -25730,7 +28959,7 @@ test "signature lifecycle: focus transitions reject pending responses" {
         try fx.sess.send("gs");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
         try fx.sess.send(" e");
-        try gridWaitFor(&fx.sess, &grid, "╭─ OZ", 5000);
+        try gridWaitFor(&fx.sess, &grid, "Files", 5000);
         try fx.sess.send("\x1b");
         try gridDrain(&fx.sess, &grid, 300);
         try releaseSignatureA(io, fx.root);
@@ -25797,10 +29026,13 @@ test "signature lifecycle: delayed response released in the same Insert context"
         // Prove both cursor moves were processed before releasing A: the
         // status column must move and return to the original byte.
         try gridWaitFor(&fx.sess, &grid, "line 1/3 col 6", 3000);
+        try expectSignatureSourceCaret(&grid, "stdin()", 6);
         try fx.sess.send("\x1b[D");
         try gridWaitFor(&fx.sess, &grid, "line 1/3 col 5", 3000);
+        try expectSignatureSourceCaret(&grid, "stdin()", 5);
         try fx.sess.send("\x1b[C");
         try gridWaitFor(&fx.sess, &grid, "line 1/3 col 6", 3000);
+        try expectSignatureSourceCaret(&grid, "stdin()", 6);
         try std.testing.expect(grid.contains("[INSERT]"));
         try releaseSignatureA(io, fx.root);
         try waitBarrierMarker(io, a, fx.root, "response-A", 6000);
@@ -25809,7 +29041,10 @@ test "signature lifecycle: delayed response released in the same Insert context"
         try std.testing.expect(grid.contains("[INSERT]"));
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
-        try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+        try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+        const saved = try std.Io.Dir.cwd().readFileAlloc(io, fx.path, a, .limited(4096));
+        defer a.free(saved);
+        try std.testing.expectEqualStrings("stdin()\nsecond\n", saved);
     }
     // Escape, re-enter Insert at the same position, then release while still
     // in the new Insert session (no extra Esc/formatting).
@@ -25821,11 +29056,16 @@ test "signature lifecycle: delayed response released in the same Insert context"
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
         try fx.sess.send("A(");
         try waitBarrierMarker(io, a, fx.root, "request-1", 6000);
+        try awaitInsertFrame(&fx.sess, &grid);
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
-        try fx.sess.send("i");
+        try expectSignatureSourceCaret(&grid, "stdin()", 5);
+        // Normal is on '(' after Escape. `a` re-enters the original gap
+        // before ')'; `i` would test another byte and miss the same-context race.
+        try fx.sess.send("a");
         try gridWaitFor(&fx.sess, &grid, "[INSERT]", 3000);
         try gridWaitFor(&fx.sess, &grid, "line 1/3 col 6", 3000);
+        try expectSignatureSourceCaret(&grid, "stdin()", 6);
         try releaseSignatureA(io, fx.root);
         try waitBarrierMarker(io, a, fx.root, "response-A", 6000);
         try gridDrain(&fx.sess, &grid, 300);
@@ -25833,7 +29073,10 @@ test "signature lifecycle: delayed response released in the same Insert context"
         try std.testing.expect(grid.contains("[INSERT]"));
         try fx.sess.send("\x1b");
         try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
-        try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+        try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+        const saved = try std.Io.Dir.cwd().readFileAlloc(io, fx.path, a, .limited(4096));
+        defer a.free(saved);
+        try std.testing.expectEqualStrings("stdin()\nsecond\n", saved);
     }
 }
 
@@ -25881,7 +29124,7 @@ test "signature lifecycle: click and immediate typing preserve the new focus req
         // One tty write: the event batch returns focus to the first editor
         // line, then A( creates a request in that NEW context before render.
         // A render-time focus cleanup must not discard this valid request.
-        try fx.sess.send("\x1b[<0;8;3M\x1b[<0;8;3mA(");
+        try fx.sess.send("\x1b[<0;8;2M\x1b[<0;8;2mA(");
         const signature = if (held) "SIG_B" else "SIG_A";
         try gridWaitFor(&fx.sess, &grid, signature, 8000);
         try gridWaitFor(&fx.sess, &grid, "stdin()", 3000);
@@ -26008,7 +29251,7 @@ test "diagnostic UI: colored range underlines follow UTF-16, hints, wraps and pa
     try sess.send("ix");
     // Inlay text may be inserted between x and const. The document column
     // proves the edit was handled without assuming virtual-text contents.
-    try gridWaitFor(&sess, &grid, "L1:C1", 5000);
+    try gridWaitPosition(&sess, &grid, 1, 1, 5000);
     try gridDrain(&sess, &grid, 300);
     // The edit can wrap "missing" across rows. Check the previously
     // decorated source cells directly rather than assuming an intact word.
@@ -26066,8 +29309,12 @@ fn erStart(io: Io, alloc: std.mem.Allocator, fixture: []const u8, rows: u16, col
 /// One editor case: initial bytes, keys, saved bytes. Fails with a dump of
 /// the mismatch so a red run is evidence, not a mystery.
 fn erEditorCase(io: Io, alloc: std.mem.Allocator, label: []const u8, initial: []const u8, keys: []const u8, expected: []const u8) !void {
+    return erEditorFileCase(io, alloc, label, ".zig", initial, keys, expected);
+}
+
+fn erEditorFileCase(io: Io, alloc: std.mem.Allocator, label: []const u8, suffix: []const u8, initial: []const u8, keys: []const u8, expected: []const u8) !void {
     var name_buf: [192:0]u8 = undefined;
-    const name = try erFixture(io, &name_buf, ".zig", initial);
+    const name = try erFixture(io, &name_buf, suffix, initial);
     defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
     var sess = try erStart(io, alloc, name, 24, 80);
     defer sess.close();
@@ -26095,6 +29342,88 @@ fn erEditorCase(io: Io, alloc: std.mem.Allocator, label: []const u8, initial: []
         std.debug.print("expected: {s}\nactual:   {s}\n", .{ expected, saved });
     }
     try std.testing.expectEqualStrings(expected, saved);
+}
+
+test "insert exit: jk Escape and Ctrl-c land on exactly the previous character" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { initial: []const u8, enter: []const u8, target: []const u8, saved_after_x: []const u8 }{
+        .{ .initial = "abcdef\n", .enter = "lli", .target = "bcdef", .saved_after_x = "acdef\n" },
+        .{ .initial = "abcdef\n", .enter = "lliX", .target = "Xcdef", .saved_after_x = "abcdef\n" },
+        .{ .initial = "a中bc\n", .enter = "lli", .target = "中bc", .saved_after_x = "abc\n" },
+        .{ .initial = "abcdef\n", .enter = "i", .target = "abcdef", .saved_after_x = "bcdef\n" },
+        .{ .initial = "first\nsecond\n", .enter = "ji", .target = "second", .saved_after_x = "first\necond\n" },
+        .{ .initial = "abc\n", .enter = "A", .target = "c", .saved_after_x = "ab\n" },
+        .{ .initial = "abc\r\n", .enter = "A", .target = "c", .saved_after_x = "ab\r\n" },
+        .{ .initial = "abc", .enter = "A", .target = "c", .saved_after_x = "ab" },
+        .{ .initial = "abcdef\nabcdef\n", .enter = "ll\x16jI", .target = "bcdef", .saved_after_x = "acdef\nabcdef\n" },
+        .{ .initial = "abcdef\nabcdef\n", .enter = "ll\x16jIX", .target = "Xcdef", .saved_after_x = "abcdef\nabXcdef\n" },
+    };
+    for ([_][]const u8{ "jk", "\x1b", "\x03" }) |exit| {
+        for (cases) |case| {
+            var name_buf: [192:0]u8 = undefined;
+            const name = try erFixture(io, &name_buf, ".txt", case.initial);
+            defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+            var sess = try erStart(io, alloc, name, 24, 100);
+            defer sess.close();
+            defer killPid(sess.pid);
+            var grid = try Grid.initSizedCols(alloc, 24, 100);
+            defer grid.deinit(alloc);
+            try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+            try sess.send(case.enter);
+            try gridWaitFor(&sess, &grid, "[INSERT]", 5000);
+            try sess.send(exit);
+            try gridWaitGone(&sess, &grid, "[INSERT]", 5000);
+            try std.testing.expect(grid.contains("[NORMAL]"));
+            const target = aiFindCellFrom(&grid, case.target, 2) orelse return error.TestUnexpectedResult;
+            // Assert the actual terminal caret, then use Normal x as an
+            // independent saved-byte oracle for the logical cursor.
+            try std.testing.expectEqual(target.row, grid.row);
+            try std.testing.expectEqual(target.col, grid.col);
+            try sess.send("x");
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+            const saved = try erRead(io, alloc, name);
+            defer alloc.free(saved);
+            try std.testing.expectEqualStrings(case.saved_after_x, saved);
+        }
+    }
+    try erEditorFileCase(io, alloc, "reenter-jk", ".txt", "abcdef\n", "llijkijkrX", "Xbcdef\n");
+    try erEditorFileCase(io, alloc, "empty-jk", ".txt", "\n", "ijk", "\n");
+    try erEditorFileCase(io, alloc, "empty-eof-jk", ".txt", "", "ijk", "");
+    try erEditorFileCase(io, alloc, "empty-line-no-wrap", ".txt", "first\n\nlast\n", "jijkiX", "first\nX\nlast\n");
+    try erEditorFileCase(io, alloc, "new-line-no-wrap", ".txt", "abc\n", "A\rjkiX", "abc\nX\n");
+}
+
+test "insert exit: movement and deletion break the pending jk chord" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { keys: []const u8, expected: []const u8 }{
+        .{ .keys = "Aj\x1b[Dk", .expected = "ajjkj\n" },
+        .{ .keys = "Aj\x7fk", .expected = "ajjk\n" },
+        .{ .keys = "Aj\x17k", .expected = "k\n" },
+        .{ .keys = "Aj\rk", .expected = "ajjj\nk\n" },
+        .{ .keys = "ij\x1b[200~Xj\x1b[201~k", .expected = "jXjkajj\n" },
+    };
+    for (cases) |case| try erEditorFileCase(io, alloc, "broken-jk", ".txt", "ajj\n", case.keys, case.expected);
+    try erEditorFileCase(io, alloc, "block-backspace-breaks-jk", ".txt", "ajj\najj\n", "ll\x16jIj\x7fk", "ajkj\najkj\n");
+    try erEditorFileCase(io, alloc, "block-paste-breaks-jk", ".txt", "ajj\najj\n", "\x16jIj\x1b[200~jj\x1b[201~k", "jjjkajj\njjjkajj\n");
+    try erEditorFileCase(io, alloc, "wheel-breaks-jk", ".txt", "abc\nrow1\nrow2\nzzzjQ\nlast\n", "Aj\x1b[<65;10;3Mk", "abcj\nrow1\nrow2\nzzzjkQ\nlast\n");
+}
+
+test "insert exit: Kitty capital J and K stay literal in single and block insert" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { keys: []const u8, expected: []const u8 }{
+        .{ .keys = "ij\x1b[107:75;2;75u", .expected = "jKajj\najj\n" },
+        .{ .keys = "i\x1b[106:74;2;74uk", .expected = "Jkajj\najj\n" },
+        .{ .keys = "ij\x1b[107;65;75u", .expected = "jKajj\najj\n" },
+        .{ .keys = "\x16jIj\x1b[107:75;2;75u", .expected = "jKajj\njKajj\n" },
+        .{ .keys = "\x16jI\x1b[106:74;2;74uk", .expected = "Jkajj\nJkajj\n" },
+        .{ .keys = "\x16jIj\x1b[107;65;75u", .expected = "jKajj\njKajj\n" },
+        .{ .keys = "i\x1b[106;1;106u\x1b[107;1;107u", .expected = "ajj\najj\n" },
+        .{ .keys = "\x16jI\x1b[106;1;106u\x1b[107;1;107u", .expected = "ajj\najj\n" },
+    };
+    for (cases) |case| try erEditorFileCase(io, alloc, "kitty-jk", ".txt", "ajj\najj\n", case.keys, case.expected);
 }
 
 test "editing reliability: insert arrows keep the EOL insertion point" {
@@ -26566,11 +29895,29 @@ test "editing reliability: paste reindents by language in one undo group" {
     }
 }
 
+/// A write barrier must observe this stage's bytes, not a `written:`/NORMAL
+/// marker left by an older frame. Drain the real PTY while waiting so output
+/// backpressure cannot prevent the command from reaching the save handler.
+fn erWaitSavedBytes(sess: *Session, grid: *Grid, alloc: std.mem.Allocator, path: []const u8, expected: []const u8) !void {
+    const deadline = std.Io.Timestamp.now(sess.io, .awake).nanoseconds + 5000 * std.time.ns_per_ms;
+    while (std.Io.Timestamp.now(sess.io, .awake).nanoseconds < deadline) {
+        const bytes = try erRead(sess.io, alloc, path);
+        const equal = std.mem.eql(u8, bytes, expected);
+        alloc.free(bytes);
+        if (equal) return;
+        try gridDrain(sess, grid, 20);
+    }
+    grid.dump();
+    return error.SavedBytesTimeout;
+}
+
 test "editing reliability: linewise p reindents pasted lines and undo is one group" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
+    const initial = "fn f() {\n    a();\n}\nif (ok) {\ncall();\n}\n";
+    const expected = "fn f() {\n    a();\n    if (ok) {\n        call();\n    }\n}\nif (ok) {\ncall();\n}\n";
     var name_buf: [192:0]u8 = undefined;
-    const name = try erFixture(io, &name_buf, ".zig", "fn f() {\n    a();\n}\nif (ok) {\ncall();\n}\n");
+    const name = try erFixture(io, &name_buf, ".zig", initial);
     defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
     var sess = try erStart(io, alloc, name, 30, 100);
     defer sess.close();
@@ -26578,21 +29925,28 @@ test "editing reliability: linewise p reindents pasted lines and undo is one gro
     var grid = try Grid.initSizedCols(alloc, 30, 100);
     defer grid.deinit(alloc);
     try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
-    // Yank the top-level block linewise, p it below `a();` inside the
-    // function: the put must be reindented to the surrounding block.
+    // Yank the top-level block linewise, then p below a() inside the fn.
+    // /10 is unique to the post-put document; NORMAL alone could match the
+    // initial /7 frame. The command already stays in Normal: a redundant
+    // bare ESC immediately before ':' can be decoded as Alt+':' by vaxis.
     try sess.send("3jVjjyggjp");
-    // The grid renders 8-space indentation as two indent guides, so assert
-    // the saved bytes after leaving the put (the semantic result).
-    try gridDrain(&sess, &grid, 300);
-    try sess.send("\x1b");
-    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try gridWaitFor(&sess, &grid, "/10 col", 5000);
+    try sess.send(":w\r");
+    try erWaitSavedBytes(&sess, &grid, alloc, name, expected);
+
+    // Really prove the stated undo contract: ONE u removes the complete put
+    // and its reindent, preserving every original line. Check saved bytes,
+    // not indent-guide glyphs, then redo the same transaction.
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "/7 col", 5000);
+    try sess.send(":w\r");
+    try erWaitSavedBytes(&sess, &grid, alloc, name, initial);
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "/10 col", 5000);
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
     const saved = try erRead(io, alloc, name);
     defer alloc.free(saved);
-    try std.testing.expectEqualStrings(
-        "fn f() {\n    a();\n    if (ok) {\n        call();\n    }\n}\nif (ok) {\ncall();\n}\n",
-        saved,
-    );
+    try std.testing.expectEqualStrings(expected, saved);
 }
 
 test "editing reliability: late completion after movement or re-insert cannot reopen the menu" {
@@ -26968,6 +30322,9 @@ test "editing reliability: buffer/window switch rejects a pending completion" {
     try std.testing.expect(try erWaitBarrier(io, dir, "received-2", 5000));
     // Buffer switch: the pending list belongs to a.zig. Then window switch
     // (split) changes the window identity again.
+    // The peer barrier does not drain the PTY. Observe Insert first so the
+    // Normal wait cannot reuse the startup frame before Escape is decoded.
+    try gridWaitFor(&sess, &grid, "[INSERT]", 3000);
     try sess.send("\x1b");
     try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
     try sess.send(":e ");
@@ -26975,7 +30332,7 @@ test "editing reliability: buffer/window switch rejects a pending completion" {
     try sess.send("\r");
     try gridWaitFor(&sess, &grid, "const b = 1;", 5000);
     try sess.send(":vs\r");
-    try gridDrain(&sess, &grid, 300);
+    try gridWaitRowContains(&sess, &grid, 2, "│", 5000);
     try aiWriteFile(io, dir, "release-all", "go");
     try std.testing.expect(try erWaitBarrier(io, dir, "delivered-1", 5000));
     try gridDrain(&sess, &grid, 500);
@@ -27321,6 +30678,4344 @@ test "editing reliability: manually selected completion survives a refresh" {
     try std.testing.expectEqualStrings("lines_insert", saved);
 }
 
+test "editing performance: large fenced docs render without per-line parser stall" {
+    // Issue #11: a completion item with 160 fenced code lines used to create
+    // one tree-sitter Highlighter per line on every docs layout (~15.5 s
+    // stall in Debug). The block is now highlighted once; this test fails on
+    // the old per-line path because the menu does not appear within 5 s.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var name_buf: [192:0]u8 = undefined;
+    const name = try erFixture(io, &name_buf, ".zig", "const a = 1;\n");
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    const oz = try erAbs(io, alloc, oz_exe_path);
+    defer alloc.free(oz);
+    const mock = try erAbs(io, alloc, "zig-out/bin/mock_lsp");
+    defer alloc.free(mock);
+    const lsp_env = try std.fmt.allocPrint(alloc, "OZ_LSP_CMD={s}", .{mock});
+    defer alloc.free(lsp_env);
+    var sess = try Session.spawnEnvSize(io, &.{ oz, name }, &.{ lsp_env, "OZ_MOCK_SCRIPT=completion_bulk_docs" }, 32, 120);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 32, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("i");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 4000);
+    const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    try sess.send("s");
+    // 5 s is already the red threshold (old path took ~15 s); the explicit
+    // elapsed assertion keeps a slow runner from passing vacuously.
+    try gridWaitFor(&sess, &grid, "BULK_DOC_START", 5000);
+    const elapsed_ms: u64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds - start_ns, std.time.ns_per_ms));
+    if (elapsed_ms >= 5000) std.debug.print("bulk docs render took {d} ms\n", .{elapsed_ms});
+    try std.testing.expect(elapsed_ms < 5000);
+    // The docs pane is scrollable (footer only appears when rows overflow).
+    try sess.send("\x06");
+    try gridWaitFor(&sess, &grid, "^F/^B", 6000);
+    try sess.send("\x03");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "editing performance: fenced docs preserve CRLF Unicode and unclosed block offsets" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |cols| {
+        var name_buf: [192:0]u8 = undefined;
+        const source = "const unchanged = 1;\n";
+        const name = try erFixture(io, &name_buf, ".zig", source);
+        defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+        const oz = try erAbs(io, alloc, oz_exe_path);
+        defer alloc.free(oz);
+        const mock = try erAbs(io, alloc, "zig-out/bin/mock_lsp");
+        defer alloc.free(mock);
+        const env = try std.fmt.allocPrint(alloc, "OZ_LSP_CMD={s}", .{mock});
+        defer alloc.free(env);
+        var sess = try Session.spawnEnvSize(io, &.{ oz, name }, &.{ env, "OZ_MOCK_SCRIPT=completion_fenced_edges" }, 32, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 32, cols);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send("i");
+        try gridWaitFor(&sess, &grid, "[INSERT]", 4000);
+        try sess.send("s");
+        try gridWaitFor(&sess, &grid, "FENCE_EDGE_START", 8000);
+        var first = false;
+        var second = false;
+        var last = false;
+        var unicode = false;
+        var syntax_colored = false;
+        for (0..6) |_| {
+            first = first or grid.contains("AFTER_FIRST");
+            second = second or grid.contains("AFTER_SECOND");
+            last = last or grid.contains("EDGE_UNCLOSED_LAST");
+            unicode = unicode or grid.contains("中😀");
+            for (0..grid.rows) |row| {
+                syntax_colored = syntax_colored or rowContainsFg(&grid, row, "const first", packRgb(0x95, 0x7F, 0xB8));
+            }
+            if (first and second and last and unicode and syntax_colored) break;
+            try sess.send("\x06");
+            try gridDrain(&sess, &grid, 250);
+        }
+        try std.testing.expect(first and second and last and unicode and syntax_colored);
+        // Rebuilding the frame while scrolling must not reuse/fill freed
+        // arena-owned block text with later row allocations.
+        try sess.send("\x02\x02\x02\x02");
+        try gridWaitFor(&sess, &grid, "FENCE_EDGE_START", 4000);
+        try std.testing.expect(grid.contains("std_fenced"));
+        try sess.send("\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+        const saved = try erRead(io, alloc, name);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(source, saved);
+    }
+}
+
+test "inlay indentation: parameter anchors preserve guides and source cursor cells" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const source = "fn hints() void {\n    call(\n        u8,\n        expected_value,\n\t\tactual_value,\n    );\n    mid_value,\n    zero_value,\n    pair_value,\n    \"中文😀\", next_value,\n}\n";
+    for ([_]u16{ 40, 80, 120 }) |cols| {
+        var name_buf: [192:0]u8 = undefined;
+        const name = try erFixture(io, &name_buf, ".zig", source);
+        defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+        const oz = try erAbs(io, alloc, oz_exe_path);
+        defer alloc.free(oz);
+        const mock = try erAbs(io, alloc, "zig-out/bin/mock_lsp");
+        defer alloc.free(mock);
+        const env = try std.fmt.allocPrint(alloc, "OZ_LSP_CMD={s}", .{mock});
+        defer alloc.free(env);
+        var sess = try Session.spawnEnvSize(io, &.{ oz, name }, &.{ env, "OZ_MOCK_SCRIPT=inlay_indent" }, 26, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(alloc, 26, cols);
+        defer grid.deinit(alloc);
+        try gridWaitFor(&sess, &grid, "NEXT: ", 8000);
+        const header = findRow(&grid, "fn hints()") orelse return error.MissingHeader;
+        const origin = glyphCol(&grid, header, "f", 0) orelse return error.MissingOrigin;
+        const type_row = findRow(&grid, "T: ") orelse return error.MissingTypeHint;
+        try std.testing.expectEqual(origin + 8, glyphCol(&grid, type_row, "T", origin).?);
+        try std.testing.expectEqual(origin, nthPipeCol(&grid, type_row, 0).?);
+        try std.testing.expectEqual(origin + 4, nthPipeCol(&grid, type_row, 1).?);
+        try std.testing.expectEqual(origin + 11, glyphCol(&grid, type_row, "u", origin).?);
+        const expected = findRow(&grid, "expected: ") orelse return error.MissingExpectedHint;
+        try std.testing.expectEqual(origin + 8, glyphCol(&grid, expected, "e", origin).?);
+        const actual = findRow(&grid, "actual: ") orelse return error.MissingActualHint;
+        try std.testing.expectEqual(origin + 8, glyphCol(&grid, actual, "a", origin).?);
+        try std.testing.expectEqual(origin, nthPipeCol(&grid, actual, 0).?);
+        try std.testing.expectEqual(origin + 4, nthPipeCol(&grid, actual, 1).?);
+        const mid = findRow(&grid, "MID: ") orelse return error.MissingMidHint;
+        try std.testing.expectEqual(origin + 2, glyphCol(&grid, mid, "M", origin).?);
+        try std.testing.expectEqual(origin, nthPipeCol(&grid, mid, 0).?);
+        const zero = findRow(&grid, "ZERO: ") orelse return error.MissingZeroHint;
+        try std.testing.expectEqual(origin, glyphCol(&grid, zero, "Z", origin).?);
+        const pair = findRow(&grid, "AB: CD: ") orelse return error.MissingSameAnchorHints;
+        try std.testing.expectEqual(origin + 4, glyphCol(&grid, pair, "A", origin).?);
+        try std.testing.expectEqual(origin + 8, glyphCol(&grid, pair, "C", origin).?);
+        const unicode_row = findRow(&grid, "NEXT: ") orelse return error.MissingUnicodeHint;
+        try std.testing.expectEqual(origin + 14, glyphCol(&grid, unicode_row, "N", origin).?);
+        try sess.send("ggjj^");
+        try gridWaitPosition(&sess, &grid, 3, 8, 4000);
+        try std.testing.expectEqual(type_row, grid.row);
+        try std.testing.expectEqual(origin + 11, grid.col);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try erRead(io, alloc, name);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(source, saved);
+    }
+}
+
+test "viewport: far jump counts wrapped rows and skips a closed fold" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var source = std.ArrayList(u8).empty;
+    defer source.deinit(a);
+    try source.appendSlice(a, "TOP_MARK\r\n");
+    for (0..1024) |_| try source.appendSlice(a, "filler\r\n");
+    try source.appendSlice(a, "FOLD_HEAD\r\n");
+    for (0..24) |_| try source.appendSlice(a, "    hidden_body\r\n");
+    try source.appendNTimes(a, 'x', 92);
+    try source.appendSlice(a, " WRAP_TAIL\r\nEOF_MARK");
+    var name_buf: [192:0]u8 = undefined;
+    const path = try erFixture(io, &name_buf, ".txt", source.items);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try erStart(io, a, path, 16, 46);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 16, 46);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "TOP_MARK", 5000);
+    try sess.send("/FOLD_HEAD\rza");
+    try gridWaitFor(&sess, &grid, "24 lines", 5000);
+    try sess.send("gg");
+    try gridWaitFor(&sess, &grid, "TOP_MARK", 5000);
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "EOF_MARK", 5000);
+    try std.testing.expect(grid.contains("FOLD_HEAD"));
+    try std.testing.expect(grid.contains("WRAP_TAIL"));
+    try std.testing.expect(!grid.contains("hidden_body"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+}
+
+test "folds: indenting the boundary updates closed range through undo and redo" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var name_buf: [192:0]u8 = undefined;
+    const name = try erFixture(io, &name_buf, ".txt", "head\n    body\nboundary\n    next\ntail\n");
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    var sess = try erStart(io, a, name, 24, 80);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("za");
+    try gridWaitFor(&sess, &grid, "1 lines", 3000);
+    try sess.send("j>");
+    try gridWaitFor(&sess, &grid, "3 lines", 3000);
+    try std.testing.expect(!grid.contains("boundary"));
+    try std.testing.expect(!grid.contains("next"));
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "1 lines", 3000);
+    try std.testing.expect(grid.contains("boundary"));
+    try sess.send("\x12");
+    try gridWaitFor(&sess, &grid, "3 lines", 3000);
+    try std.testing.expect(!grid.contains("boundary"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try erRead(io, a, name);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("head\n    body\n    boundary\n    next\ntail\n", saved);
+}
+
+test "editing input: Note F handles legacy and Kitty shifted command and target" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var plain_buf: [192:0]u8 = undefined;
+    const plain = try erFixture(io, &plain_buf, ".txt", "OTHER_BUFFER\n");
+    defer std.Io.Dir.cwd().deleteFile(io, plain) catch {};
+    var notes_buf: [128]u8 = undefined;
+    const notes_dir = try notesTestDir(io, &notes_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, notes_dir) catch {};
+    const note = try std.fmt.allocPrint(a, "{s}/find.md", .{notes_dir});
+    defer a.free(note);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, note, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "body_OoneOtwo\n");
+    }
+    const env = try std.fmt.allocPrint(a, "OZ_NOTES_DIR={s}", .{notes_dir});
+    defer a.free(env);
+    const oz = try erAbs(io, a, oz_exe_path);
+    defer a.free(oz);
+    var sess = try Session.spawnEnvSize(io, &.{ oz, plain }, &.{env}, 30, 120);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try sess.send("2");
+    try gridWaitFor(&sess, &grid, "find.md", 5000);
+    try sess.send("\r");
+    var elapsed: u32 = 0;
+    while (aiFindCellFrom(&grid, "body_OoneOtwo", 30) == null and elapsed < 5000) : (elapsed += 100) {
+        try gridDrain(&sess, &grid, 100);
+    }
+    try std.testing.expect(aiFindCellFrom(&grid, "body_OoneOtwo", 30) != null);
+    // A cursor/edit acknowledgement in the editor proves Notes gave away focus.
+    try sess.send("$FOrX");
+    try gridWaitFor(&sess, &grid, "body_OoneXtwo", 5000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "body_OoneOtwo", 5000);
+    // Same logical line and same backwards match, but both shifted letters
+    // use Kitty's alternate-codepoint encoding rather than legacy bytes.
+    try sess.send("$\x1b[102:70;2;70u\x1b[111:79;2;79urY");
+    try gridWaitFor(&sess, &grid, "body_OoneYtwo", 5000);
+    try std.testing.expect(grid.contains("[NORMAL]"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try erRead(io, a, note);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("body_OoneYtwo\n", saved);
+}
+
+test "editing input: quote pairs never manufacture a third quote" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, text: []const u8, keys: []const u8, want: []const u8 }{
+        .{ .label = "word double pair", .text = "word\n", .keys = "A\"\"", .want = "word\"\"\n" },
+        .{ .label = "word backtick pair", .text = "word\n", .keys = "A``", .want = "word``\n" },
+        .{ .label = "word apostrophe pair", .text = "word\n", .keys = "A''", .want = "word''\n" },
+        .{ .label = "first double quote pairs", .text = "word\n", .keys = "A\"", .want = "word\"\"\n" },
+        .{ .label = "first backtick pairs", .text = "word\n", .keys = "A`", .want = "word``\n" },
+        .{ .label = "contraction", .text = "don\n", .keys = "A't", .want = "don't\n" },
+        .{ .label = "existing string closes literally", .text = "\"abc\n", .keys = "A\"", .want = "\"abc\"\n" },
+        .{ .label = "escaped quote stays literal", .text = "foo\\\n", .keys = "A\"", .want = "foo\\\"\n" },
+        .{ .label = "apostrophe within word", .text = "ab\n", .keys = "li'", .want = "a'b\n" },
+        .{ .label = "non ASCII word apostrophes", .text = "中\n", .keys = "A''", .want = "中''\n" },
+        .{ .label = "empty pair backspace", .text = "\n", .keys = "i\"\x7f", .want = "\n" },
+        .{ .label = "pair undo is atomic", .text = "word\n", .keys = "A\"\"\x03u", .want = "word\n" },
+    };
+    for (cases) |c| try erEditorCase(io, a, c.label, c.text, c.keys, c.want);
+}
+
+test "editing input: Normal o indents open blocks and expands the selected empty block" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, suffix: []const u8 = ".zig", text: []const u8, keys: []const u8, want: []const u8 }{
+        .{ .label = "empty brace block", .text = "{}\n", .keys = "oX", .want = "{\n    X\n}\n" },
+        .{ .label = "empty function", .text = "fn f() {}\n", .keys = "f{oX", .want = "fn f() {\n    X\n}\n" },
+        .{ .label = "already expanded block", .text = "fn f() {\n}\n", .keys = "f{oX", .want = "fn f() {\n    X\n}\n" },
+        .{ .label = "closer stays ordinary o", .text = "{}\n", .keys = "loX", .want = "{}\nX\n" },
+        .{ .label = "tabs and CRLF", .text = "\tif (x) {}\r\n", .keys = "f{oX", .want = "\tif (x) {\r\n\t\tX\r\n\t}\r\n" },
+        .{ .label = "quoted braces are literal", .text = "const s = \"{}\";\n", .keys = "f{oX", .want = "const s = \"{}\";\nX\n" },
+        .{ .label = "comment braces are literal", .text = "// {}\n", .keys = "f{oX", .want = "// {}\nX\n" },
+        .{ .label = "Markdown remains literal", .suffix = ".md", .text = "{}\n", .keys = "oX", .want = "{}\nX\n" },
+        .{ .label = "Python language rule", .suffix = ".py", .text = "def f():\n    pass\n", .keys = "oX", .want = "def f():\n    X\n    pass\n" },
+        .{ .label = "undo open plus typing atomically", .text = "{}\n", .keys = "oX\x03u", .want = "{}\n" },
+        .{ .label = "redo restores expanded block", .text = "{}\n", .keys = "oX\x03u\x12", .want = "{\n    X\n}\n" },
+    };
+    for (cases) |c| try erEditorFileCase(io, a, c.label, c.suffix, c.text, c.keys, c.want);
+}
+
+test "file tree safety: G gg and editing keys stay in the navigator" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_navroute_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const original = "SOURCE_A\nSOURCE_B\nSOURCE_C\n";
+    try writeTestFile(io, root, "edit.txt", original);
+    var name_buf: [24]u8 = undefined;
+    for (0..40) |n| try writeTestFile(io, root, try std.fmt.bufPrint(&name_buf, "z{d:0>2}.txt", .{n}), "");
+    const path = try std.fmt.allocPrint(alloc, "{s}/edit.txt", .{root});
+    defer alloc.free(path);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 30, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "SOURCE_A", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "z00.txt", 8000);
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "z39.txt", 8000);
+    try std.testing.expect(gridHasPosition(&grid, 1, 0));
+    try sess.send("gg");
+    try gridWaitFor(&sess, &grid, "z00.txt", 8000);
+    try std.testing.expect(!grid.contains("z39.txt"));
+    // Kitty reports base g plus logical G, with Ctrl/Alt preserved.
+    try sess.send("\x1b[103:71;6;71u\x1b[103:71;4;71u");
+    try gridDrain(&sess, &grid, 150);
+    try std.testing.expect(!grid.contains("z39.txt"));
+    try std.testing.expect(gridHasPosition(&grid, 1, 0));
+    try sess.send("\x1b[103:71;2;71u");
+    try gridWaitFor(&sess, &grid, "z39.txt", 8000);
+    try sess.send("gg");
+    try gridWaitFor(&sess, &grid, "z00.txt", 8000);
+    try sess.send("xux\x12");
+    try sess.send("\x17l");
+    try gridWaitFor(&sess, &grid, "NORMAL", 8000);
+    const exit_code = try sess.commandAndWaitExit(":wq\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer f.close(io);
+    var saved: [128]u8 = undefined;
+    const count = try f.readPositionalAll(io, &saved, 0);
+    try std.testing.expectEqualStrings(original, saved[0..count]);
+}
+
+test "file tree safety: Backspace changes only browsing root and persists" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_navparent_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const project = try std.fmt.allocPrint(alloc, "{s}/project", .{root});
+    defer alloc.free(project);
+    try std.Io.Dir.cwd().createDirPath(io, project);
+    try writeTestFile(io, root, "PARENT_ONLY.txt", "outside\n");
+    try writeTestFile(io, project, "inside.txt", "UNCHANGED_BODY\n");
+    const path = try std.fmt.allocPrint(alloc, "{s}/inside.txt", .{project});
+    defer alloc.free(path);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 30, 120, project);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 30, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "UNCHANGED_BODY", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 8000);
+    try std.testing.expect(!grid.contains("PARENT_ONLY"));
+    try sess.send("\x7f");
+    try gridWaitFor(&sess, &grid, "PARENT_ONLY", 8000);
+    // Closing/reopening retains the browsing directory, not project cwd.
+    try sess.send(" e");
+    try gridWaitGone(&sess, &grid, "PARENT_ONLY", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "PARENT_ONLY", 8000);
+    try std.testing.expect(gridHasPosition(&grid, 1, 0));
+    try std.testing.expect(grid.contains("NORMAL"));
+    const exit_code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), exit_code);
+}
+
+test "file tree safety: a creates files and directories in a modal without overwriting" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_navcreate_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const folder = try std.fs.path.join(alloc, &.{ root, "folder" });
+    defer alloc.free(folder);
+    try std.Io.Dir.cwd().createDirPath(io, folder);
+    try writeTestFile(io, root, "edit.txt", "KEEP_DOCUMENT\n");
+    const path = try std.fs.path.join(alloc, &.{ root, "edit.txt" });
+    defer alloc.free(path);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 30, 120);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "KEEP_DOCUMENT", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "folder", 8000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    // Bracketed paste belongs to the filename prompt, not the background.
+    try sess.send("\x1b[200~child.txt\x1b[201~\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "child.txt", 8000);
+    const child = try std.fs.path.join(alloc, &.{ folder, "child.txt" });
+    defer alloc.free(child);
+    _ = try std.Io.Dir.cwd().statFile(io, child, .{});
+    try writeTestFile(io, folder, "child.txt", "PRESERVE_EXISTING\n");
+    // The newly selected file creates siblings in its parent directory.
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("child.txt\r");
+    try gridWaitFor(&sess, &grid, "PathAlreadyExists", 8000);
+    try std.testing.expect(grid.contains("New file / directory"));
+    try sess.send("\x15../escape.txt\r");
+    try gridWaitFor(&sess, &grid, "InvalidName", 8000);
+    try mouseClickAt(&sess, 100, 3);
+    try std.testing.expect(grid.contains("New file / directory"));
+    // Error recovery keeps the input usable and allows UTF-8 + spaces.
+    try sess.send("\x15子 目录/\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    const made_dir = try std.fs.path.join(alloc, &.{ folder, "子 目录" });
+    defer alloc.free(made_dir);
+    var directory = try std.Io.Dir.cwd().openDir(io, made_dir, .{});
+    directory.close(io);
+    try gridWaitFor(&sess, &grid, "子 目录", 8000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("cancelled.txt\x1b");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    const cancelled = try std.fs.path.join(alloc, &.{ made_dir, "cancelled.txt" });
+    defer alloc.free(cancelled);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, cancelled, .{}));
+    try std.testing.expect(gridHasPosition(&grid, 1, 0));
+    try std.testing.expect(grid.contains("NORMAL"));
+    const code = try sess.commandAndWaitExit(":wq\r");
+    try std.testing.expectEqual(@as(u32, 0), code);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1024));
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("KEEP_DOCUMENT\n", bytes);
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, child, alloc, .limited(1024));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("PRESERVE_EXISTING\n", kept);
+}
+
+test "file tree safety: creation works in an empty compact dashboard" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_navempty_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, null, 24, 40, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(alloc, 24, 40);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "oz", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 8000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    // Empty confirmation cancels without making a filesystem entry.
+    try sess.send("\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("文\x7fempty.txt\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "empty.txt", 8000);
+    const created = try std.fs.path.join(alloc, &.{ root, "empty.txt" });
+    defer alloc.free(created);
+    _ = try std.Io.Dir.cwd().statFile(io, created, .{});
+    const code = try sess.commandAndWaitExit(":q!\r");
+    try std.testing.expectEqual(@as(u32, 0), code);
+}
+
+test "integration repair: Normal o and undo preserve closed folds and inlay anchors" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const source = "fn folded() {\n    hidden();\n}\nfn empty() {}\n";
+    var name_buf: [192:0]u8 = undefined;
+    const name = try erFixture(io, &name_buf, ".zig", source);
+    defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+    const oz = try erAbs(io, a, oz_exe_path);
+    defer a.free(oz);
+    const mock = try erAbs(io, a, "zig-out/bin/mock_lsp");
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    // Only the first hint request is answered: undo cannot pass by waiting
+    // for a later LSP response to repair a stale local hint transform.
+    var sess = try Session.spawnEnvSize(io, &.{ oz, name }, &.{ env, "OZ_MOCK_SCRIPT=inlay_eol" }, 26, 120);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 26, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, ": eol", 8000);
+    try sess.send("za");
+    try gridWaitFor(&sess, &grid, "1 lines", 4000);
+    try sess.send("jjf{oX");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 4000);
+    try gridWaitPosition(&sess, &grid, 5, 5, 4000);
+    try std.testing.expect(!grid.contains("hidden"));
+    const header = findRow(&grid, "fn empty() {") orelse return error.MissingEmptyHeader;
+    try std.testing.expect(!rowContains(&grid, header, ": eol"));
+    try std.testing.expect(rowContains(&grid, header + 2, "}: eol"));
+    try sess.send("\x03");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "fn empty() {}: eol", 4000);
+    try std.testing.expect(!grid.contains("hidden"));
+    try std.testing.expect(grid.contains("1 lines"));
+    try sess.send("\x12");
+    try gridWaitGone(&sess, &grid, "fn empty() {}", 4000);
+    const restored = findRow(&grid, "fn empty() {") orelse return error.MissingRedoHeader;
+    try std.testing.expect(rowContains(&grid, restored + 2, "}: eol"));
+    try std.testing.expect(grid.contains("1 lines"));
+    try std.testing.expect(!grid.contains("hidden"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try erRead(io, a, name);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("fn folded() {\n    hidden();\n}\nfn empty() {\n    X\n}\n", saved);
+}
+
+fn completionDedupRows(grid: *Grid, needle: []const u8) usize {
+    var count: usize = 0;
+    for (0..grid.rows) |row| if (rowContains(grid, row, needle) and rowContains(grid, row, "│")) {
+        count += 1;
+    };
+    return count;
+}
+
+test "completion dedup: local refresh replaces old prefixes and does not accumulate candidates" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var path_buf: [128:0]u8 = undefined;
+    const path = try wsTempFile(io, &path_buf, "completion_dedup.txt", "alphabet alphanumeric azure\n\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var sess = try Session.spawnEnv(io, &.{ oz_exe_path, path }, &.{});
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("Gi");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 3000);
+    try sess.send("a");
+    try gridDrain(&sess, &grid, 300);
+    try std.testing.expectEqual(@as(usize, 1), completionDedupRows(&grid, "azure"));
+    try sess.send("l");
+    try gridDrain(&sess, &grid, 300);
+    try std.testing.expectEqual(@as(usize, 0), completionDedupRows(&grid, "azure"));
+    try std.testing.expectEqual(@as(usize, 1), completionDedupRows(&grid, "alphabet"));
+    try sess.send("p");
+    try gridDrain(&sess, &grid, 300);
+    try std.testing.expectEqual(@as(usize, 1), completionDedupRows(&grid, "alphabet"));
+    try std.testing.expectEqual(@as(usize, 1), completionDedupRows(&grid, "alphanumeric"));
+    try sess.send("\x05z"); // C-e dismisses before a nonmatching suffix.
+    try gridDrain(&sess, &grid, 300);
+    try std.testing.expectEqual(@as(usize, 0), completionDedupRows(&grid, "alphabet"));
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "completion dedup: LSP duplicates collapse while same-label different insertions survive" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "completion_duplicates", "const x = ", 30, 120);
+    defer fx.deinit(io, a);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("Adu");
+    try gridWaitFor(&fx.sess, &grid, "DEDUP_A_DOC", 8000);
+    try std.testing.expectEqual(@as(usize, 2), completionDedupRows(&grid, "duplicateProbe"));
+    try fx.sess.send("\x0e");
+    try gridWaitFor(&fx.sess, &grid, "DEDUP_B_DOC", 5000);
+    try fx.sess.send("\r");
+    try gridWaitFor(&fx.sess, &grid, "const x = duplicateProbe_B", 5000);
+    try fx.sess.send("\x1b");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+    const disk = try readDiskFile(io, a, fx.path);
+    defer a.free(disk);
+    try std.testing.expectEqualStrings("const x = duplicateProbe_B", disk);
+}
+
+test "path completion: bare HOME, nested directories, prefix refresh and exact insertion" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "Docs", .default_dir);
+    try tmp.dir.createDir(io, "Docs/jump", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Docs/note.txt", .data = "note" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Docs/.hidden", .data = "hidden" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "editor.txt", .data = "" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const home = try std.fmt.allocPrint(a, "HOME={s}", .{root});
+    defer a.free(home);
+    const file = try std.fs.path.join(a, &.{ root, "editor.txt" });
+    defer a.free(file);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, file }, &.{home}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("i~");
+    try gridWaitFor(&sess, &grid, "Docs/", 5000);
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "note.txt", 5000);
+    try std.testing.expect(!grid.contains(".hidden"));
+    try sess.send("j");
+    try gridDrain(&sess, &grid, 250);
+    try std.testing.expectEqual(@as(usize, 0), completionDedupRows(&grid, "note.txt"));
+    try std.testing.expectEqual(@as(usize, 1), completionDedupRows(&grid, "jump/"));
+    try sess.send("\x7fn");
+    try gridWaitFor(&sess, &grid, "note.txt", 5000);
+    try sess.send("\r");
+    try gridDrain(&sess, &grid, 250);
+    try std.testing.expectEqual(@as(usize, 0), completionDedupRows(&grid, "note.txt"));
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const bytes = try readDiskFile(io, a, file);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("~/Docs/note.txt", bytes);
+}
+
+test "path completion: quoted Unicode paths with spaces preserve both delimiters" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "中文 dir", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "中文 dir/file name.txt", .data = "content" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "editor.txt", .data = "" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const file = try std.fs.path.join(a, &.{ root, "editor.txt" });
+    defer a.free(file);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, file }, &.{}, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    // Paste only the random temp path. Typing a generated "jk" would leave
+    // Insert mode. The quote, path triggers and Unicode filename are real keys.
+    try sess.send("i\"\x1b[200~");
+    try sess.send(root);
+    try sess.send("\x1b[201~/中文 dir/fi");
+    try gridWaitFor(&sess, &grid, "file name.txt", 5000);
+    try sess.send("\r");
+    try gridDrain(&sess, &grid, 250);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const bytes = try readDiskFile(io, a, file);
+    defer a.free(bytes);
+    const expected = try std.fmt.allocPrint(a, "\"{s}/中文 dir/file name.txt\"", .{root});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, bytes);
+}
+
+test "path completion: local paths beat a genuinely late LSP response and survive reentry" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "edge:gated", "gated", 30, 120);
+    defer fx.deinit(io, a);
+    try aiWriteFile(io, fx.root, "fixture_file.txt", "content");
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("A\x0e");
+    try gridWaitFor(&fx.sess, &grid, "[INSERT]", 3000);
+    try waitBarrierMarker(io, a, fx.root, "completion-received-1", 5000);
+    try fx.sess.send("\x17./");
+    try gridWaitFor(&fx.sess, &grid, "fixture_file.txt", 5000);
+    // The old server is released only AFTER a real path menu is rendered.
+    try aiWriteFile(io, fx.root, "release-completion", "go");
+    try waitBarrierMarker(io, a, fx.root, "completion-delivered", 5000);
+    try gridDrain(&fx.sess, &grid, 300);
+    try std.testing.expect(grid.contains("fixture_file.txt"));
+    try std.testing.expect(!grid.contains("gated_alpha"));
+    try std.testing.expect(!grid.contains("GATED_ALPHA_DOC"));
+    try fx.sess.send("\x1b[D");
+    try gridWaitGone(&fx.sess, &grid, "fixture_file.txt", 3000);
+    try fx.sess.send("\x1b");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try fx.sess.send("Af");
+    try gridWaitFor(&fx.sess, &grid, "fixture_file.txt", 5000);
+    try std.testing.expect(!grid.contains("gated_alpha"));
+    try fx.sess.send("\r");
+    try gridDrain(&fx.sess, &grid, 150);
+    try fx.sess.send("\x1b");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+    const bytes = try readDiskFile(io, a, fx.path);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("./fixture_file.txt", bytes);
+}
+
+test "path completion: accepting mid-component replaces its suffix and preserves the tail" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, keys: []const u8, want: []const u8 }{
+        .{ .text = "./longname.txt", .keys = "4li\x0e", .want = "./longname.txt" },
+        .{ .text = "\"./long file.txt\"; AFTER", .keys = "5li\x0e", .want = "\"./long file.txt\"; AFTER" },
+        .{ .text = "./subold/child.txt", .keys = "4li\x0e", .want = "./subnew/child.txt" },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const target = if (c.text[0] == '"') "long file.txt" else "longname.txt";
+        try tmp.dir.writeFile(io, .{ .sub_path = target, .data = "target" });
+        try tmp.dir.createDir(io, "subnew", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "subnew/child.txt", .data = "target" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "editor.txt", .data = c.text });
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root_len = try tmp.dir.realPath(io, &root_buf);
+        const root = root_buf[0..root_len];
+        const file = try std.fs.path.join(a, &.{ root, "editor.txt" });
+        defer a.free(file);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, file }, &.{}, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(c.keys);
+        try gridWaitFor(&sess, &grid, "[INSERT]", 3000);
+        // Enter follows the synchronous local-provider request in FIFO order.
+        try sess.send("\r\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const bytes = try readDiskFile(io, a, file);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(c.want, bytes);
+    }
+}
+
+test "path completion: relative CLI files resolve dot and dotdot against their own directory" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, candidate: []const u8, want: []const u8 }{
+        .{ .text = "./si", .candidate = "sibling.txt", .want = "./sibling.txt" },
+        .{ .text = "../pa", .candidate = "parent.txt", .want = "../parent.txt" },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "src", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/sibling.txt", .data = "target" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "parent.txt", .data = "target" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/editor.txt", .data = c.text });
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root_len = try tmp.dir.realPath(io, &root_buf);
+        const root = root_buf[0..root_len];
+        const file = try std.fs.path.join(a, &.{ root, "src/editor.txt" });
+        defer a.free(file);
+        // Deliberately use a relative CLI argument, with a distinct process cwd.
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "src/editor.txt" }, &.{}, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send("A\x0e");
+        try gridWaitFor(&sess, &grid, c.candidate, 3000);
+        try sess.send("\r\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const bytes = try readDiskFile(io, a, file);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(c.want, bytes);
+    }
+}
+
+test "path completion: delayed semantic resolve cannot revive over a path menu or reentry" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "edge:duplicate", "du", 30, 120);
+    defer fx.deinit(io, a);
+    try aiWriteFile(io, fx.root, "fixture_file.txt", "target");
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("A\x0e");
+    try gridWaitFor(&fx.sess, &grid, "fn duplicate() void", 5000);
+    try fx.sess.send("\x17./");
+    try gridWaitFor(&fx.sess, &grid, "fixture_file.txt", 5000);
+    // Delivery is gated until the newer filesystem provider is visible.
+    try aiWriteFile(io, fx.root, "release-resolve", "go");
+    try waitBarrierMarker(io, a, fx.root, "resolve-delivered", 5000);
+    try gridDrain(&fx.sess, &grid, 400);
+    try std.testing.expect(grid.contains("fixture_file.txt"));
+    try std.testing.expect(!grid.contains("A_LATE_DOC"));
+    try fx.sess.send("\x1b[D");
+    try gridWaitGone(&fx.sess, &grid, "fixture_file.txt", 3000);
+    try fx.sess.send("\x03");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try fx.sess.send("Af");
+    try gridWaitFor(&fx.sess, &grid, "fixture_file.txt", 5000);
+    try std.testing.expect(!grid.contains("A_LATE_DOC"));
+    try fx.sess.send("\r\x03");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+    const bytes = try readDiskFile(io, a, fx.path);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("./fixture_file.txt", bytes);
+}
+
+fn expectAdjacentCompletionPanels(grid: *Grid) !void {
+    for (0..grid.rows) |row| {
+        const left = glyphCol(grid, row, "╭", 0) orelse continue;
+        const menu_right = glyphCol(grid, row, "╮", left + 1) orelse continue;
+        const doc_left = glyphCol(grid, row, "╭", menu_right + 1) orelse continue;
+        const doc_right = glyphCol(grid, row, "╮", doc_left + 1) orelse continue;
+        try std.testing.expectEqual(menu_right + 1, doc_left);
+        _ = try assertPopupBoxAt(grid, row, left, menu_right);
+        _ = assertPopupBoxAt(grid, row, doc_left, doc_right) catch |err| {
+            grid.dump();
+            return err;
+        };
+        try std.testing.expect(doc_right < grid.cols);
+        return;
+    }
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "completion adjacent: explanation remains right and touching across right-edge cursor and resize" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const padding = try a.alloc(u8, 96);
+    defer a.free(padding);
+    @memset(padding, ' ');
+    const source = try std.fmt.allocPrint(a, "{s}std", .{padding});
+    defer a.free(source);
+    var fx = try startCompletionMock(io, a, "completion_rich", source, 30, 120);
+    defer fx.deinit(io, a);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("A.");
+    try gridWaitFor(&fx.sess, &grid, "A contiguous", 8000);
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    try expectAdjacentCompletionPanels(&grid);
+    try fx.sess.send("\x0e");
+    try gridWaitFor(&fx.sess, &grid, "Duplicates ArrayList", 5000);
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    try expectAdjacentCompletionPanels(&grid);
+    try fx.sess.send("\x10");
+    try gridWaitFor(&fx.sess, &grid, "A contiguous", 5000);
+    for ([_]u16{ 80, 40, 120 }) |cols| {
+        const size = Winsize{ .ws_row = 30, .ws_col = cols, .ws_xpixel = cols * 10, .ws_ypixel = 600 };
+        _ = linux.ioctl(fx.sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+        grid.deinit(a);
+        grid = try Grid.initSizedCols(a, 30, cols);
+        try gridWaitFor(&fx.sess, &grid, "ArrayList", 8000);
+        try gridSettle(&fx.sess, &grid, 100, 3000);
+        if (cols >= 64) {
+            try gridWaitFor(&fx.sess, &grid, "A contiguous", 5000);
+            try gridSettle(&fx.sess, &grid, 100, 3000);
+            try expectAdjacentCompletionPanels(&grid);
+        } else {
+            try gridWaitGone(&fx.sess, &grid, "A contiguous", 3000);
+            try std.testing.expectEqual(@as(usize, 1), try countPopupBoxes(&grid));
+        }
+        try frame.expectNoHorizontalOverflow(&grid, cols);
+    }
+    try fx.sess.send("\x1b");
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "path completion: accept transforms one-shot inlay anchors before any refresh" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cases = [_]struct { initial: []const u8, target: []const u8 }{
+        .{ .initial = "fi", .target = "filename_long.txt" },
+        .{ .initial = "filename_obsolete_suffix.txt", .target = "file.txt" },
+    };
+    for (cases) |c| {
+        const source = try std.fmt.allocPrint(a, "const path = \"./{s}\";\nconst tail = 0;\n", .{c.initial});
+        defer a.free(source);
+        var fx = try startCompletionMock(io, a, "inlay_eol", source, 30, 120);
+        defer fx.deinit(io, a);
+        try aiWriteFile(io, fx.root, c.target, "target");
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&fx.sess, &grid, ": eol", 8000);
+        try std.testing.expect(grid.contains("[NORMAL]"));
+        try fx.sess.send("f\"5li\x0e");
+        try gridWaitFor(&fx.sess, &grid, c.target, 5000);
+        try fx.sess.send("\r");
+        const expected_line = try std.fmt.allocPrint(a, "const path = \"./{s}\";", .{c.target});
+        defer a.free(expected_line);
+        try gridWaitPosition(&fx.sess, &grid, 1, expected_line.len - 2, 3000);
+        // Stay in the SAME Insert session. The mock answers inlayHint only
+        // once, so a new response cannot conceal a missing local transform.
+        const row = findRow(&grid, "const path") orelse return error.TestUnexpectedResult;
+        const src_col = aiCellIndexOf(&grid, row, expected_line) orelse {
+            grid.dump();
+            return error.TestUnexpectedResult;
+        };
+        const hint_col = aiCellIndexOf(&grid, row, ": eol") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(src_col + expected_line.len, hint_col);
+        try std.testing.expect(grid.contains("[INSERT]"));
+        try fx.sess.send("\x03");
+        try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 3000);
+        try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":wq\r"));
+        const bytes = try readDiskFile(io, a, fx.path);
+        defer a.free(bytes);
+        const expected = try std.fmt.allocPrint(a, "{s}\nconst tail = 0;\n", .{expected_line});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, bytes);
+    }
+}
+
+test "gutter: padding separates numbers signs and source with wide wrapped mouse targets" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const mock = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/mock_lsp", a);
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    const wide_line = "中中\tabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdef_TAIL";
+    const source = "const a = 1;\n" ++ wide_line ++ "\n";
+    for ([_]u16{ 40, 80, 120 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "gutter.zig", source);
+        var path_buf: [220:0]u8 = undefined;
+        const path = try bufPrintZ(&path_buf, "{s}/gutter.zig", .{root});
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{env}, 24, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "const a", 8000);
+        try gridWaitFor(&sess, &grid, "\u{f467}", 8000);
+        try gridWaitFor(&sess, &grid, ": i32", 8000);
+        const diagnostic = aiFindCellFrom(&grid, "\u{f467}", 0).?;
+        const origin = .{ .row = diagnostic.row, .col = diagnostic.col + 2 };
+        const source_cell = aiFindCellFrom(&grid, "const a", 0).?;
+        try std.testing.expectEqual(source_cell.row, diagnostic.row);
+        try std.testing.expect(source_cell.col >= origin.col);
+        try std.testing.expectEqual(@as(usize, 4), origin.col);
+        try std.testing.expectEqualStrings(" ", frame.cellText(&grid, origin.row, origin.col - 1));
+        try std.testing.expectEqualStrings("\u{f467}", frame.cellText(&grid, origin.row, origin.col - 2));
+        try std.testing.expectEqualStrings(" ", frame.cellText(&grid, origin.row, origin.col - 3));
+        try std.testing.expectEqualStrings("1", frame.cellText(&grid, origin.row, origin.col - 4));
+        try std.testing.expectEqual(@as(u8, 0), frame.cellUnderlineStyle(&grid, origin.row, origin.col - 1));
+        const wide = aiFindCellFrom(&grid, "中中", 0).?;
+        try mouseClickAt(&sess, @intCast(wide.col + 1), @intCast(wide.row));
+        try gridWaitPosition(&sess, &grid, 2, 0, 8000);
+        const tail = aiFindCellFrom(&grid, "_TAIL", 0).?;
+        try std.testing.expectEqualStrings("A", frame.cellText(&grid, tail.row, tail.col + 2));
+        try mouseClickAt(&sess, @intCast(tail.col + 2), @intCast(tail.row));
+        // 2 CJK glyphs (4 cells), a 4-cell tab, 56 letters, then "_T".
+        try gridWaitPosition(&sess, &grid, 2, 66, 8000);
+        try sess.send("rX");
+        try gridWaitFor(&sess, &grid, "_TXIL", 8000);
+        const code = try sess.commandAndWaitExit(":wq\r");
+        try std.testing.expectEqual(@as(u32, 0), code);
+        const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+        defer a.free(saved);
+        const target_byte = comptime std.mem.indexOf(u8, source, "_TAIL").? + 2;
+        const expected = source[0..target_byte] ++ "X" ++ source[target_byte + 1 ..];
+        try std.testing.expectEqualStrings(expected, saved);
+    }
+}
+
+/// Observe a specific source cell, never a status/global substring which
+/// could acknowledge an older frame or a different pane's label.
+fn gutterWaitCell(sess: *Session, grid: *Grid, row: usize, col: usize, expected: []const u8) !void {
+    var elapsed: i32 = 0;
+    while (!std.mem.eql(u8, frame.cellText(grid, row, col), expected) and elapsed < 5000) {
+        const n = try readAvailable(sess.pty.master, sess.out[sess.used..], 100);
+        if (n == 0) {
+            elapsed += 100;
+            continue;
+        }
+        sess.used += n;
+        grid.feed(sess.out[sess.used - n .. sess.used]);
+    }
+    if (!std.mem.eql(u8, frame.cellText(grid, row, col), expected)) grid.dump();
+    try std.testing.expectEqualStrings(expected, frame.cellText(grid, row, col));
+}
+
+test "gutter: tiny split fallbacks keep source visible and the one-cell editor clickable" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |deep| {
+        var doc = std.ArrayList(u8).empty;
+        defer doc.deinit(a);
+        try doc.appendSlice(a, "S\n");
+        if (deep) {
+            for (0..14998) |_| try doc.appendSlice(a, "x\n");
+            try doc.append(a, 'x'); // exactly 15,000 logical lines
+        }
+        var name_buf: [192:0]u8 = undefined;
+        var other_buf: [192:0]u8 = undefined;
+        const name = try erFixture(io, &name_buf, ".txt", doc.items);
+        defer std.Io.Dir.cwd().deleteFile(io, name) catch {};
+        const other = try erFixture(io, &other_buf, ".txt", "OTHER_BUFFER\n");
+        defer std.Io.Dir.cwd().deleteFile(io, other) catch {};
+        var sess = try erStart(io, a, name, 24, 40);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, 40);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        // The first pane remains 20 columns wide, so its nominal source cell
+        // is an independent edit acknowledgement before checking tiny panes.
+        const first_source: usize = if (deep) 8 else 4;
+        try sess.send(":vs\r:vs\r:vs\r:vs\rrA");
+        try gutterWaitCell(&sess, &grid, 1, first_source, "A");
+        // The right-most one-cell source stays visible after further splits;
+        // independent dividers never occupy that source cell.
+        try gutterWaitCell(&sess, &grid, 1, 39, "A");
+        try sess.send(":vs\rrB");
+        try gutterWaitCell(&sess, &grid, 1, first_source, "B");
+        try gutterWaitCell(&sess, &grid, 1, 39, "B");
+        try sess.send(":vs\rrC");
+        try gutterWaitCell(&sess, &grid, 1, first_source, "C");
+        try gutterWaitCell(&sess, &grid, 1, 39, "C");
+        // Explicitly choose the leftmost editor before opening another buffer.
+        // A click on the one-cell source must reclaim keyboard focus,
+        // even though a historical separator occupied that exact same cell.
+        const command = try std.fmt.allocPrint(a, "\x17h\x17h\x17h\x17h\x17h\x17h:e {s}\r", .{other});
+        defer a.free(command);
+        try sess.send(command);
+        try gridWaitFor(&sess, &grid, "OTHER_BUFFER", 5000);
+        try mouseClickAt(&sess, 39, 1);
+        try sess.send("rD:w\r");
+        try gridWaitFor(&sess, &grid, "written:", 5000);
+        try gutterWaitCell(&sess, &grid, 1, 39, "D");
+        try std.testing.expect(grid.contains("OTHER_BUFFER"));
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+        const saved = try erRead(io, a, name);
+        defer a.free(saved);
+        const expected = try a.dupe(u8, doc.items);
+        defer a.free(expected);
+        expected[0] = 'D';
+        try std.testing.expectEqualStrings(expected, saved);
+        const untouched = try erRead(io, a, other);
+        defer a.free(untouched);
+        try std.testing.expectEqualStrings("OTHER_BUFFER\n", untouched);
+    }
+}
+
+test "gutter: an invisible editor leaf must not hide the visible AI prompt cursor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "zero.txt", "S\n");
+    const file = try std.fs.path.join(a, &.{ root, "zero.txt" });
+    defer a.free(file);
+    const home = try std.fmt.allocPrint(a, "HOME={s}", .{root});
+    defer a.free(home);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, file }, &.{home}, 24, 48, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 48);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    // Focus the left one-cell sibling, then shrink it to zero width. Normal
+    // navigation now skips invisible panes, so enter this state by resize
+    // rather than relying on the old zero-distance Ctrl-w h focus loop.
+    try sess.send(":vs\r:vs\r:vs\r:vs\r:vs\r\x17hrY");
+    try gutterWaitCell(&sess, &grid, 1, 46, "Y");
+    const size = Winsize{ .ws_row = 24, .ws_col = 40, .ws_xpixel = 0, .ws_ypixel = 0 };
+    _ = linux.ioctl(sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+    grid.deinit(a);
+    grid = try Grid.initSizedCols(a, 24, 40);
+    try gutterWaitCell(&sess, &grid, 1, 4, "Y");
+    try sess.send("rZ");
+    try gridWaitFor(&sess, &grid, "Z", 5000);
+    const source_z = aiFindCellFrom(&grid, "Z", 0).?;
+    try std.testing.expectEqual(@as(usize, 4), source_z.col);
+    try std.testing.expect(source_z.row >= 1);
+    try gridDrain(&sess, &grid, 200);
+    const before_show = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25h") orelse 0;
+    const before_hide = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25l") orelse 0;
+    try std.testing.expect(before_hide > before_show);
+    try sess.send(" aZERO_PROMPT");
+    try gridWaitFor(&sess, &grid, "ZERO_PROMPT", 5000);
+    try gridDrain(&sess, &grid, 200);
+    const shown = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25h") orelse 0;
+    const hidden = std.mem.lastIndexOf(u8, sess.out[0..sess.used], "\x1b[?25l") orelse 0;
+    try std.testing.expect(shown > hidden);
+}
+
+test "file tree safety: explicitly created hidden entries stay visible across refresh" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_navhidden_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "edit.txt", "ORIGINAL_DOCUMENT\n");
+    try writeTestFile(io, root, ".unrequested", "KEEP_HIDDEN\n");
+    const path = try std.fs.path.join(a, &.{ root, "edit.txt" });
+    defer a.free(path);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "ORIGINAL_DOCUMENT", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 8000);
+    try std.testing.expect(!grid.contains(".unrequested"));
+    // Starting on a regular file captures its parent, then selects the
+    // explicitly created dotfile despite the default hidden-entry filter.
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send(".gitignore\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, ".gitignore", 8000);
+    try std.testing.expect(rowContains(&grid, grid.row, ".gitignore"));
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("normal.txt\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "normal.txt", 8000);
+    try std.testing.expect(grid.contains(".gitignore"));
+    try std.testing.expect(!grid.contains(".unrequested"));
+    // Hidden directories are selected too, so the next `a` creates inside
+    // them rather than silently creating a sibling in the wrong directory.
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send(".config/\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, ".config", 8000);
+    try std.testing.expect(rowContains(&grid, grid.row, ".config"));
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send(".nested\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, ".nested", 8000);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("after.txt\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "after.txt", 8000);
+    try std.testing.expect(grid.contains(".nested"));
+    // Refresh the ancestor too: revealed hidden subtrees keep their open
+    // state and descendants, not just their top-level directory name.
+    try sess.send("G");
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("root-next.txt\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "root-next.txt", 8000);
+    try std.testing.expect(grid.contains(".nested"));
+    try std.testing.expect(!grid.contains(".unrequested"));
+    const ignore = try std.fs.path.join(a, &.{ root, ".gitignore" });
+    defer a.free(ignore);
+    try std.Io.Dir.cwd().deleteFile(io, ignore);
+    try sess.send("a");
+    try gridWaitFor(&sess, &grid, "New file / directory", 8000);
+    try sess.send("refresh.txt\r");
+    try gridWaitGone(&sess, &grid, "New file / directory", 8000);
+    try gridWaitFor(&sess, &grid, "refresh.txt", 8000);
+    try gridWaitGone(&sess, &grid, ".gitignore", 8000);
+    try std.testing.expect(grid.contains(".nested"));
+    const code = try sess.commandAndWaitExit(":wq\r");
+    try std.testing.expectEqual(@as(u32, 0), code);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024));
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("ORIGINAL_DOCUMENT\n", saved);
+    const nested = try std.fs.path.join(a, &.{ root, ".config", ".nested" });
+    defer a.free(nested);
+    _ = try std.Io.Dir.cwd().statFile(io, nested, .{});
+    const after = try std.fs.path.join(a, &.{ root, ".config", "after.txt" });
+    defer a.free(after);
+    _ = try std.Io.Dir.cwd().statFile(io, after, .{});
+}
+
+test "hover documentation: body after a long signature and paging preserve cursor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "hover_long", "const document_anchor = 1;\n", 30, 120);
+    defer fx.deinit(io, a);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("K");
+    try gridWaitFor(&fx.sess, &grid, "Opens a file.", 5000);
+    try gridWaitFor(&fx.sess, &grid, "Go to OpenFlags", 3000);
+    try gridWaitFor(&fx.sess, &grid, "^F/^B", 3000);
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    const cursor_row = grid.row;
+    const cursor_col = grid.col;
+    var pages: usize = 0;
+    while (!grid.contains("HOVER_LAST_DOC") and pages < 40) : (pages += 1) {
+        try fx.sess.send("\x06");
+        try gridSettle(&fx.sess, &grid, 50, 1000);
+    }
+    try std.testing.expect(grid.contains("HOVER_LAST_DOC"));
+    try std.testing.expect(!grid.contains("HOVER_FIRST_DOC"));
+    try std.testing.expect(grid.contains("nested_doc_value"));
+    var keys: [60]u8 = undefined;
+    @memset(&keys, 0x06);
+    try fx.sess.send(&keys);
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    try std.testing.expect(grid.contains("HOVER_LAST_DOC"));
+    try std.testing.expectEqual(cursor_row, grid.row);
+    try std.testing.expectEqual(cursor_col, grid.col);
+    @memset(&keys, 0x02);
+    try fx.sess.send(&keys);
+    try gridWaitFor(&fx.sess, &grid, "HOVER_FIRST_DOC", 5000);
+    try std.testing.expectEqual(cursor_row, grid.row);
+    try std.testing.expectEqual(cursor_col, grid.col);
+    try fx.sess.send("l");
+    try gridWaitGone(&fx.sess, &grid, "HOVER_FIRST_DOC", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+}
+fn hoverDocPageToLast(sess: *Session, grid: *Grid) !void {
+    var pages: usize = 0;
+    while (!grid.contains("HOVER_LAST_DOC") and pages < 40) : (pages += 1) {
+        try sess.send("\x06");
+        try gridSettle(sess, grid, 50, 1000);
+    }
+    try std.testing.expect(grid.contains("HOVER_LAST_DOC"));
+}
+
+fn expectHoverInside(grid: *Grid, minimum_col: usize, maximum_col: usize) !void {
+    for (0..grid.rows) |row| {
+        const left = glyphCol(grid, row, "╭", 0) orelse continue;
+        const right = glyphCol(grid, row, "╮", left + 1) orelse continue;
+        if (!(left >= minimum_col and right < maximum_col)) {
+            std.debug.print("hover bounds left={d} right={d} expected=[{d},{d}) last_grid_col={d}\n", .{ left, right, minimum_col, maximum_col, grid.col });
+            grid.dump();
+            return error.TestUnexpectedResult;
+        }
+        const bottom = try assertPopupBoxAt(grid, row, left, right);
+        try std.testing.expect(bottom < grid.rows - 1);
+        return;
+    }
+    grid.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "hover documentation: narrow split and resize keep Unicode and all borders inside the owner" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "hover_long", "const narrow_anchor = 1;\n", 30, 120);
+    defer fx.deinit(io, a);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send(":vs\r\x17l");
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    const split = glyphCol(&grid, 2, "│", 0) orelse return error.TestUnexpectedResult;
+    try fx.sess.send("K");
+    try gridWaitFor(&fx.sess, &grid, "Opens a file.", 5000);
+    try gridWaitFor(&fx.sess, &grid, "中文", 5000);
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    // Vertical separator is painted at the right leaf's own first gutter
+    // column; LeafRect.col includes that cell (the float may use its pane).
+    try expectHoverInside(&grid, split, 120);
+    try hoverDocPageToLast(&fx.sess, &grid);
+    for ([_]u16{ 80, 120 }) |cols| {
+        const size = Winsize{ .ws_row = 30, .ws_col = cols, .ws_xpixel = cols * 10, .ws_ypixel = 600 };
+        _ = linux.ioctl(fx.sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+        grid.deinit(a);
+        grid = try Grid.initSizedCols(a, 30, cols);
+        try gridWaitFor(&fx.sess, &grid, "^F/^B", 5000);
+        try gridSettle(&fx.sess, &grid, 100, 3000);
+        const divider = glyphCol(&grid, 2, "│", 0) orelse return error.TestUnexpectedResult;
+        try expectHoverInside(&grid, divider, cols);
+        try frame.expectNoHorizontalOverflow(&grid, cols);
+        try hoverDocPageToLast(&fx.sess, &grid);
+    }
+    // The source cursor is at BOL; h would be a no-op and correctly keep
+    // the docs alive. Prove a real source-column change before dismissal.
+    try fx.sess.send("l");
+    try gridWaitFor(&fx.sess, &grid, "line 1/2 col 1", 3000);
+    try gridWaitGone(&fx.sess, &grid, "HOVER_LAST_DOC", 3000);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "hover documentation: long plaintext remains literal and scrollable" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "plain.zig", "const plain_anchor = 1;\n");
+    const path = try std.fmt.allocPrint(a, "{s}/plain.zig", .{root});
+    defer a.free(path);
+    const mock = try erAbs(io, a, "zig-out/bin/mock_lsp");
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{ env, "OZ_MOCK_SCRIPT=hover_long", "OZ_HOVER_FORCE_PLAINTEXT=1" }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("K");
+    try gridWaitFor(&sess, &grid, "HOVER_FIRST_DOC", 5000);
+    try std.testing.expect(grid.contains("```zig"));
+    const row = findRow(&grid, "pub fn openFile") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!rowContainsFg(&grid, row, "pub", packRgb(0x95, 0x7F, 0xB8)));
+    try hoverDocPageToLast(&sess, &grid);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "hover documentation: an unclosed fenced block reports the actual row cap" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fx = try startCompletionMock(io, a, "hover_unclosed_cap", "const capped_anchor = 1;\n", 30, 120);
+    defer fx.deinit(io, a);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&fx.sess, &grid, "[NORMAL]", 8000);
+    try fx.sess.send("K");
+    try gridWaitFor(&fx.sess, &grid, "cap_0", 10000);
+    var pages: [200]u8 = undefined;
+    @memset(&pages, 0x06);
+    try fx.sess.send(&pages);
+    try gridWaitFor(&fx.sess, &grid, "documentation truncated", 10000);
+    try std.testing.expect(!grid.contains("UNREACHABLE_AFTER_CAP"));
+    try gridSettle(&fx.sess, &grid, 100, 3000);
+    try expectHoverInside(&grid, 0, 120);
+    try std.testing.expectEqual(@as(u32, 0), try fx.sess.commandAndWaitExit(":qa!\r"));
+}
+
+const hoverLatePeer =
+    \\#!/usr/bin/env python3
+    \\import json
+    \\import os
+    \\from pathlib import Path
+    \\import select
+    \\buf = bytearray()
+    \\held = []
+    \\count = 0
+    \\
+    \\def reply(rid, value):
+    \\    body = json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': value}).encode()
+    \\    data = ('Content-Length: %d\r\n\r\n' % len(body)).encode() + body
+    \\    while data:
+    \\        data = data[os.write(1, data):]
+    \\
+    \\while True:
+    \\    if held and Path('release-hover').exists():
+    \\        for rid in held:
+    \\            reply(rid, {'contents': {'kind': 'markdown', 'value': '```zig\nconst late_a = 1;\n```\nLATE_HOVER_A'}})
+    \\        held.clear()
+    \\        Path('hover-delivered-A').write_text('done')
+    \\    if not select.select([0], [], [], 0.02)[0]:
+    \\        continue
+    \\    chunk = os.read(0, 65536)
+    \\    if not chunk:
+    \\        break
+    \\    buf.extend(chunk)
+    \\    while True:
+    \\        split = buf.find(b'\r\n\r\n')
+    \\        if split < 0:
+    \\            break
+    \\        size = int(bytes(buf[:split]).split(b':', 1)[1])
+    \\        if len(buf) < split + 4 + size:
+    \\            break
+    \\        msg = json.loads(buf[split+4:split+4+size])
+    \\        del buf[:split+4+size]
+    \\        rid = msg.get('id')
+    \\        method = msg.get('method')
+    \\        if method == 'initialize':
+    \\            reply(rid, {'capabilities': {'textDocumentSync': 2, 'hoverProvider': True}})
+    \\        elif method == 'textDocument/hover':
+    \\            count += 1
+    \\            if count == 1:
+    \\                held.append(rid)
+    \\                Path('hover-received-A').write_text('done')
+    \\            else:
+    \\                reply(rid, {'contents': {'kind': 'markdown', 'value': '```zig\nconst current_b = 2;\n```\nCURRENT_HOVER_B'}})
+    \\        elif method == 'exit':
+    \\            raise SystemExit
+    \\        elif rid is not None:
+    \\            reply(rid, None)
+;
+
+test "hover documentation: late A cannot replace B or revive after movement and Insert reentry" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const original = "const anchor_a = 1;\nconst anchor_b = 2;\n";
+    try aiWriteFile(io, root, "hover.zig", original);
+    try aiWriteFile(io, root, "hover_peer.py", hoverLatePeer);
+    const path = try std.fmt.allocPrint(a, "{s}/hover.zig", .{root});
+    defer a.free(path);
+    const peer = try std.fmt.allocPrint(a, "{s}/hover_peer.py", .{root});
+    defer a.free(peer);
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, peer, .{});
+        defer file.close(io);
+        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    }
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{peer});
+    defer a.free(env);
+    const oz = try erAbs(io, a, oz_exe_path);
+    defer a.free(oz);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz, path }, &.{env}, 30, 100, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 100);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("K");
+    try waitBarrierMarker(io, a, root, "hover-received-A", 5000);
+    try sess.send("lK");
+    try gridWaitFor(&sess, &grid, "CURRENT_HOVER_B", 5000);
+    try aiWriteFile(io, root, "release-hover", "go");
+    try waitBarrierMarker(io, a, root, "hover-delivered-A", 5000);
+    try gridSettle(&sess, &grid, 100, 3000);
+    try std.testing.expect(grid.contains("CURRENT_HOVER_B"));
+    try std.testing.expect(!grid.contains("LATE_HOVER_A"));
+    try sess.send("j");
+    try gridWaitGone(&sess, &grid, "CURRENT_HOVER_B", 3000);
+    try sess.send("K");
+    try gridWaitFor(&sess, &grid, "CURRENT_HOVER_B", 5000);
+    try sess.send("i");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 3000);
+    try gridWaitGone(&sess, &grid, "CURRENT_HOVER_B", 3000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 3000);
+    try sess.send("K");
+    try gridWaitFor(&sess, &grid, "CURRENT_HOVER_B", 5000);
+    try std.testing.expect(!grid.contains("LATE_HOVER_A"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const bytes = try erRead(io, a, path);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings(original, bytes);
+}
+
+test "hover documentation: real ZLS includes declaration comments and reaches the final paragraph" {
+    const zls_path = @import("e2e_options").real_zls orelse return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var source = std.ArrayList(u8).empty;
+    defer source.deinit(a);
+    try source.appendSlice(a, "/// Opens a file. REAL_HOVER_DOC_OPEN\n");
+    for (0..32) |i| {
+        const line = try std.fmt.allocPrint(a, "/// Documentation paragraph {d} retains the complete description.\n", .{i});
+        defer a.free(line);
+        try source.appendSlice(a, line);
+    }
+    try source.appendSlice(a, "/// REAL_HOVER_DOC_LAST\npub fn documentedOpenFile(path: []const u8) void { _ = path; }\n");
+    for (0..80) |_| try source.appendSlice(a, "// keep declaration comments outside the source viewport\n");
+    try source.appendSlice(a, "pub fn main() void { documentedOpenFile(\"hello\"); }\n");
+    try aiWriteFile(io, root, "real_hover.zig", source.items);
+    const path = try std.fmt.allocPrint(a, "{s}/real_hover.zig", .{root});
+    defer a.free(path);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{zls_path});
+    defer a.free(env);
+    const oz = try erAbs(io, a, oz_exe_path);
+    defer a.free(oz);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz, path }, &.{env}, 30, 100, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 100);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 10000);
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "pub fn main", 5000);
+    try std.testing.expect(!grid.contains("REAL_HOVER_DOC_OPEN"));
+    try sess.send("0/documentedOpenFile\rK");
+    try gridWaitFor(&sess, &grid, "REAL_HOVER_DOC_OPEN", 12000);
+    var pages: usize = 0;
+    while (!grid.contains("REAL_HOVER_DOC_LAST") and pages < 20) : (pages += 1) {
+        try sess.send("\x06");
+        try gridSettle(&sess, &grid, 50, 1000);
+    }
+    try std.testing.expect(grid.contains("REAL_HOVER_DOC_LAST"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+// Issue #42: editor virtual text belongs below every terminal surface.
+const terminal_blame_author = "OZ_BLAME_LAYER_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn terminalBlameRepo(io: Io, alloc: std.mem.Allocator, root: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "config", "user.email", "e2e@test" },
+        &.{ "git", "config", "user.name", terminal_blame_author },
+    }) |argv| alloc.free(try runCmdCapture(io, alloc, argv, root));
+    var lines: [60]u8 = undefined;
+    for (0..30) |i| @memcpy(lines[i * 2 ..][0..2], "x\n");
+    try writeTestFile(io, root, "a.txt", &lines);
+    alloc.free(try runCmdCapture(io, alloc, &.{ "git", "add", "a.txt" }, root));
+    alloc.free(try runCmdCapture(io, alloc, &.{ "git", "commit", "-qm", "terminal overlay" }, root));
+}
+
+fn expectTerminalCoversBlame(grid: *Grid, box: frame.Rect, row: usize, blame_fg: u32) !void {
+    try std.testing.expect(row >= box.top and row <= box.bottom);
+    for (box.left..box.right + 1) |col| {
+        const text = frame.cellText(grid, row, col);
+        if (text.len != 0 and !std.mem.eql(u8, text, " ") and frame.cellFg(grid, row, col) == blame_fg) {
+            std.debug.print("blame overwrote terminal cell row={d} col={d}: '{s}'\n", .{ row, col, text });
+            grid.dump();
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The right border is part of the covered area, not only PTY text.
+    const right_border: []const u8 = if (row == box.top) "╮" else if (row == box.bottom) "╯" else "│";
+    try std.testing.expectEqualStrings(right_border, frame.cellText(grid, row, box.right));
+}
+
+test "terminal blame layering: cached blame stays below all layouts and an unfocused terminal" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [180]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_terminal_blame_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try terminalBlameRepo(io, alloc, root);
+    const Case = struct { key: []const u8, kind: TermBoxKind, file: []const u8 };
+    const cases = [_]Case{
+        .{ .key = "\x1br", .kind = .floating, .file = "a.txt:9" },
+        .{ .key = "\x1bw", .kind = .bottom, .file = "a.txt:18" },
+        .{ .key = "\x1be", .kind = .right, .file = "a.txt:9" },
+    };
+    const accent = packRgb(0xE6, 0xC3, 0x84);
+    for ([_]u16{ 80, 40 }) |cols| {
+        for (cases) |case| {
+            var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, case.file }, null, 24, cols, root);
+            defer sess.close();
+            defer killPid(sess.pid);
+            var grid = try Grid.initSizedCols(alloc, 24, cols);
+            defer grid.deinit(alloc);
+            try gridWaitFor(&sess, &grid, "OZ_BLAME_LAYER", 10000);
+            const ghost = termFindText(&grid, "OZ_BLAME_LAYER") orelse return error.TestUnexpectedResult;
+            const blame_fg = frame.cellFg(&grid, ghost.row, ghost.col);
+            try sess.send(case.key);
+            const inner_w: usize = switch (case.kind) {
+                .floating => if (cols == 80) 62 else 38,
+                .bottom => cols - 2,
+                .right => if (cols == 80) 30 else 28,
+            };
+            const inner_h: usize = switch (case.kind) {
+                .floating => 11,
+                .bottom => 6,
+                .right => 21,
+            };
+            const box = try termWaitBoxInner(&sess, &grid, inner_w, inner_h, 10000);
+            _ = try uiPump(&sess, &grid, 700);
+            try sess.send("printf 'TERM_%s\\n' BLAME_READY\r");
+            try gridWaitFor(&sess, &grid, "TERM_BLAME_READY", 10000);
+            _ = try uiPump(&sess, &grid, 1200);
+            try expectTerminalCoversBlame(&grid, box, ghost.row, blame_fg);
+            // Editor decorations OUTSIDE the terminal must not be disabled.
+            if (ghost.col < box.left) {
+                try std.testing.expectEqual(blame_fg, frame.cellFg(&grid, ghost.row, ghost.col));
+                try std.testing.expectEqualStrings("O", frame.cellText(&grid, ghost.row, ghost.col));
+            }
+            if (case.kind == .floating) {
+                try mouseClickAt(&sess, 0, grid.rows - 1);
+            } else {
+                try sess.send("\x1b");
+            }
+            try termWaitFocus(&sess, &grid, box, accent, false, 5000);
+            _ = try uiPump(&sess, &grid, 1200);
+            try expectTerminalCoversBlame(&grid, box, ghost.row, blame_fg);
+            // The first layout key re-focuses a visible persistent session.
+            try sess.send(case.key);
+            try termWaitFocus(&sess, &grid, box, accent, true, 5000);
+            try sess.send(case.key);
+            try gridWaitGone(&sess, &grid, "oz terminal", 5000);
+            try gridWaitFor(&sess, &grid, "OZ_BLAME_LAYER", 5000);
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+        }
+    }
+}
+
+test "terminal blame layering: a gated late result cannot paint over a float or its resize" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [180]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/oz_terminal_blame_late_{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try terminalBlameRepo(io, alloc, root);
+    const real_git_out = try runCmdCapture(io, alloc, &.{ "/bin/sh", "-c", "command -v git" }, root);
+    defer alloc.free(real_git_out);
+    const bin = try std.fmt.allocPrint(alloc, "{s}/bin", .{root});
+    defer alloc.free(bin);
+    try std.Io.Dir.cwd().createDir(io, bin, .default_dir);
+    try writeTestFile(io, bin, "git",
+        \\#!/bin/sh
+        \\if [ "$1" = blame ]; then
+        \\  : > "$OZ_BLAME_GATE/blame-started"
+        \\  while [ ! -f "$OZ_BLAME_GATE/blame-release" ]; do sleep 0.02; done
+        \\  "$OZ_BLAME_REAL_GIT" "$@"
+        \\  result=$?
+        \\  : > "$OZ_BLAME_GATE/blame-done"
+        \\  exit "$result"
+        \\fi
+        \\exec "$OZ_BLAME_REAL_GIT" "$@"
+        \\
+    );
+    alloc.free(try runCmdCapture(io, alloc, &.{ "chmod", "+x", "git" }, bin));
+    const path_env = try std.fmt.allocPrint(alloc, "PATH={s}:/usr/bin:/bin:/usr/local/bin", .{bin});
+    defer alloc.free(path_env);
+    const gate_env = try std.fmt.allocPrint(alloc, "OZ_BLAME_GATE={s}", .{root});
+    defer alloc.free(gate_env);
+    const real_git_env = try std.fmt.allocPrint(alloc, "OZ_BLAME_REAL_GIT={s}", .{std.mem.trim(u8, real_git_out, "\r\n")});
+    defer alloc.free(real_git_env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt:9" }, &.{ path_env, gate_env, real_git_env }, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    // Release the child even if an assertion fails before the normal release.
+    defer writeTestFile(io, root, "blame-release", "") catch {};
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "NORMAL", 10000);
+    try std.testing.expect(try erWaitBarrier(io, root, "blame-started", 10000));
+    const row = grid.row;
+    try std.testing.expect(!grid.contains("OZ_BLAME"));
+    try sess.send("\x1br");
+    var box = try termWaitLayout(&sess, &grid, .floating, 10000);
+    _ = try uiPump(&sess, &grid, 700);
+    try sess.send("printf 'TERM_%s\\n' LATE_READY\r");
+    try gridWaitFor(&sess, &grid, "TERM_LATE_READY", 10000);
+    _ = try uiPump(&sess, &grid, 1200);
+    const done_path = try std.fmt.allocPrint(alloc, "{s}/blame-done", .{root});
+    defer alloc.free(done_path);
+    try std.testing.expect(!pathExists(io, done_path));
+    // The terminal is visible and CursorHold has elapsed BEFORE Git returns.
+    try writeTestFile(io, root, "blame-release", "");
+    try std.testing.expect(try erWaitBarrier(io, root, "blame-done", 10000));
+    // The float leaves exactly the author's first letter exposed on this row.
+    try gridWaitRowContains(&sess, &grid, row, "x O", 5000);
+    try std.testing.expectEqualStrings("O", frame.cellText(&grid, row, box.left - 1));
+    const blame_fg = frame.cellFg(&grid, row, box.left - 1);
+    _ = try uiPump(&sess, &grid, 1200);
+    try expectTerminalCoversBlame(&grid, box, row, blame_fg);
+    const accent = packRgb(0xE6, 0xC3, 0x84);
+    try mouseClickAt(&sess, 0, grid.rows - 1);
+    try termWaitFocus(&sess, &grid, box, accent, false, 5000);
+    try expectTerminalCoversBlame(&grid, box, row, blame_fg);
+    try sess.send("\x1br");
+    try termWaitFocus(&sess, &grid, box, accent, true, 5000);
+    try sess.send("\x1br");
+    try gridWaitGone(&sess, &grid, "oz terminal", 5000);
+    try gridWaitFor(&sess, &grid, "OZ_BLAME_LAYER", 5000);
+    try sess.send("\x1br");
+    box = try termWaitLayout(&sess, &grid, .floating, 10000);
+    _ = try uiPump(&sess, &grid, 700);
+    try expectTerminalCoversBlame(&grid, box, row, blame_fg);
+    const size = Winsize{ .ws_row = 24, .ws_col = 40, .ws_xpixel = 400, .ws_ypixel = 480 };
+    _ = linux.ioctl(sess.pty.master, TIOCSWINSZ, @intFromPtr(&size));
+    var narrow = try Grid.initSizedCols(alloc, 24, 40);
+    defer narrow.deinit(alloc);
+    box = try termWaitBoxInner(&sess, &narrow, 38, 11, 10000);
+    _ = try uiPump(&sess, &narrow, 1200);
+    try expectTerminalCoversBlame(&narrow, box, row, blame_fg);
+    try mouseClickAt(&sess, 0, narrow.rows - 1);
+    try termWaitFocus(&sess, &narrow, box, accent, false, 5000);
+    try sess.send("\x1br");
+    try termWaitFocus(&sess, &narrow, box, accent, true, 5000);
+    try sess.send("\x1br");
+    try gridWaitGone(&sess, &narrow, "oz terminal", 5000);
+    try gridWaitFor(&sess, &narrow, "OZ_BLAME_LAYER", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+}
+
+test "terminal blame layering: inline diagnostics stay below terminals but gl remains modal" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var line: [230]u8 = undefined;
+    @memset(&line, 'a');
+    const prefix = "const a = 1; // ";
+    @memcpy(line[0..prefix.len], prefix);
+    const content = try std.fmt.allocPrint(alloc, "{s}\nconst b = 2;\nconst c = 3;\n", .{line});
+    defer alloc.free(content);
+    try aiWriteFile(io, root, "diag.zig", content);
+    var path_buf: [220:0]u8 = undefined;
+    const path = try bufPrintZ(&path_buf, "{s}/diag.zig", .{root});
+    var sess = try diagUiSession(io, alloc, root, path);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "unused function parameter", 10000);
+    const label = termFindText(&grid, "unused function parameter") orelse return error.TestUnexpectedResult;
+    const diag_fg = frame.cellFg(&grid, label.row, label.col);
+    try sess.send("\x1br");
+    const box = try termWaitLayout(&sess, &grid, .floating, 10000);
+    _ = try uiPump(&sess, &grid, 700);
+    try sess.send("printf 'TERM_%s\\n' DIAG_READY\r");
+    try gridWaitFor(&sess, &grid, "TERM_DIAG_READY", 10000);
+    const accent = packRgb(0xE6, 0xC3, 0x84);
+    try mouseClickAt(&sess, 0, grid.rows - 1);
+    try termWaitFocus(&sess, &grid, box, accent, false, 5000);
+    _ = try uiPump(&sess, &grid, 300);
+    try expectTerminalCoversBlame(&grid, box, label.row, diag_fg);
+    // An intentional diagnostic popup retains its original foreground layer.
+    try sess.send("gl");
+    try gridWaitFor(&sess, &grid, "Diagnostics (2)", 5000);
+    const popup = frame.findBoxByTitle(&grid, "Diagnostics (2)") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(popup.intersects(box));
+    try gridWaitFor(&sess, &grid, "WARNING_FIRST", 5000);
+    try sess.send("\x1b");
+    try gridWaitGone(&sess, &grid, "Diagnostics (2)", 5000);
+    try expectTerminalCoversBlame(&grid, box, label.row, diag_fg);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+}
+
+// Issues #44/#45: pane geometry and explicit Ex file destinations.
+fn splitStateDir(io: Io, buf: []u8) ![]const u8 {
+    const stamp = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const root = try std.fmt.bufPrint(buf, "/tmp/oz_split_state_{d}_{d}_{d}", .{ linux.getpid(), tmp_counter, stamp });
+    tmp_counter += 1;
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    return root;
+}
+
+fn splitStateRows(io: Io, a: std.mem.Allocator, root: []const u8, name: []const u8, prefix: []const u8, count: usize) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (0..count) |i| {
+        const row = try std.fmt.allocPrint(a, "{s}{d}\n", .{ prefix, i });
+        defer a.free(row);
+        try text.appendSlice(a, row);
+    }
+    try writeTestFile(io, root, name, text.items);
+}
+
+fn splitStateNumbers(grid: *Grid, prefix: []const u8, cursor_line: usize) !void {
+    var checked: usize = 0;
+    for (2..grid.rows - 1) |r| {
+        const row = grid.rowText(r);
+        const at = std.mem.indexOf(u8, row, prefix) orelse continue;
+        const marker_col = aiCellIndexOf(grid, r, prefix) orelse return error.TestUnexpectedResult;
+        var pane_col: usize = 0;
+        for (0..marker_col) |col| {
+            if (std.mem.eql(u8, frame.cellText(grid, r, col), "│")) pane_col = col + 1;
+        }
+        var end = at + prefix.len;
+        while (end < row.len and std.ascii.isDigit(row[end])) : (end += 1) {}
+        const index = try std.fmt.parseInt(usize, row[at + prefix.len .. end], 10);
+        var digits: [16]u8 = undefined;
+        var n: usize = 0;
+        for (row[grid.rowByteOf(r, pane_col)..at]) |c| {
+            if (std.ascii.isDigit(c)) {
+                digits[n] = c;
+                n += 1;
+            }
+        }
+        const relative = if (index == cursor_line) index + 1 else if (index > cursor_line) index - cursor_line else cursor_line - index;
+        var expected: [16]u8 = undefined;
+        const want = try std.fmt.bufPrint(&expected, "{d}", .{relative});
+        if (!std.mem.eql(u8, want, digits[0..n])) {
+            std.debug.print("pane gutter: {s}{d} expected '{s}', got '{s}'\n", .{ prefix, index, want, digits[0..n] });
+            grid.dump();
+        }
+        try std.testing.expectEqualStrings(want, digits[0..n]);
+        checked += 1;
+    }
+    try std.testing.expect(checked >= 11);
+}
+
+fn splitStateCount(grid: *Grid, needle: []const u8) usize {
+    var n: usize = 0;
+    for (1..grid.rows - 1) |r| n += countInRow(grid, r, needle);
+    return n;
+}
+
+test "split file state: tree open preserves complete relative numbers in both panes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try splitStateRows(io, a, root, "a.txt", "A_ROW_", 31);
+    try splitStateRows(io, a, root, "b.txt", "B_ROW_", 130);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "A_ROW_0", 5000);
+    try sess.send(":vs\r");
+    try gridSettle(&sess, &grid, 80, 3000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try selectTreeEntryByName(&sess, &grid, "b.txt");
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "B_ROW_0", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    try splitStateNumbers(&grid, "A_ROW_", 0);
+    try splitStateNumbers(&grid, "B_ROW_", 0);
+    try sess.send("\x17l:13\r");
+    try gridWaitFor(&sess, &grid, "line 13/", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    try splitStateNumbers(&grid, "A_ROW_", 12);
+    try splitStateNumbers(&grid, "B_ROW_", 0);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "split file state: horizontal and nested separators never cover the first source row" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "FIRST_SOURCE_ROW\nsecond\nthird\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "FIRST_SOURCE_ROW", 5000);
+    try sess.send(":sp\r");
+    try gridWaitFor(&sess, &grid, "────", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    try std.testing.expectEqual(@as(usize, 2), splitStateCount(&grid, "FIRST_SOURCE_ROW"));
+    try sess.send(":vs\r");
+    try gridSettle(&sess, &grid, 80, 3000);
+    try std.testing.expectEqual(@as(usize, 3), splitStateCount(&grid, "FIRST_SOURCE_ROW"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+fn splitStateExCase(command: []const u8) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "BASIC_A\n");
+    try writeTestFile(io, root, "b.txt", "TARGET_B\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "BASIC_A", 5000);
+    try sess.send("iDIRTY_");
+    try gridWaitFor(&sess, &grid, "INSERT", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    if (std.mem.eql(u8, command, "e")) {
+        try sess.send(":vs\r");
+        try gridSettle(&sess, &grid, 80, 3000);
+    }
+    const keys = try std.fmt.allocPrint(a, ":{s} b.txt\r", .{command});
+    defer a.free(keys);
+    try sess.send(keys);
+    try gridWaitFor(&sess, &grid, "TARGET_B", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    const target = termFindText(&grid, "TARGET_B") orelse return error.TestUnexpectedResult;
+    if (std.mem.eql(u8, command, "sp")) {
+        var divider: ?usize = null;
+        for (2..grid.rows - 1) |r| {
+            if (std.mem.indexOf(u8, grid.rowText(r), "────") != null) {
+                divider = r;
+                break;
+            }
+        }
+        try std.testing.expect(target.row > (divider orelse return error.TestUnexpectedResult));
+    } else try std.testing.expect(target.col > grid.cols / 2);
+    try std.testing.expect(grid.contains("DIRTY_BASIC_A"));
+    try sess.send(":e draft 中.md\r");
+    try gridWaitFor(&sess, &grid, "md line 1/1", 5000);
+    const draft = try std.fmt.allocPrint(a, "{s}/draft 中.md", .{root});
+    defer a.free(draft);
+    try std.testing.expect(!pathExists(io, draft));
+    try sess.send("iDRAFT_PAYLOAD");
+    try gridWaitFor(&sess, &grid, "INSERT", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":w\r");
+    try gridWaitFor(&sess, &grid, "written", 5000);
+    try erWaitSavedBytes(&sess, &grid, a, draft, "DRAFT_PAYLOAD");
+    const a_path = try std.fmt.allocPrint(a, "{s}/a.txt", .{root});
+    defer a.free(a_path);
+    const bytes = try absFileText(io, a, a_path);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("BASIC_A\n", bytes);
+    try sess.send(":e a.txt\r");
+    try gridWaitFor(&sess, &grid, "DIRTY_BASIC_A", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "split file state: sp file opens the new pane and new file buffers remain unwritten until w" {
+    try splitStateExCase("sp");
+}
+test "split file state: vs file opens the new pane and preserves unsaved source" {
+    try splitStateExCase("vs");
+}
+test "split file state: e file targets the focused right pane and supports missing files" {
+    try splitStateExCase("e");
+}
+
+test "split file state: filename Tab completion preserves each split command" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "ORIGINAL_PANE\n");
+    try writeTestFile(io, root, "complete-target.txt", "COMPLETED_TARGET\n");
+    for ([_][]const u8{ "sp", "split", "vs", "vsplit" }) |cmd| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "ORIGINAL_PANE", 5000);
+        const keys = try std.fmt.allocPrint(a, ":{s} complete-t\t", .{cmd});
+        defer a.free(keys);
+        try sess.send(keys);
+        const completed = try std.fmt.allocPrint(a, ":{s} complete-target.txt", .{cmd});
+        defer a.free(completed);
+        try gridWaitFor(&sess, &grid, completed, 5000);
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "COMPLETED_TARGET", 5000);
+        try std.testing.expect(grid.contains("ORIGINAL_PANE"));
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "split file state: invalid file arguments restore the pane layout and cursor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "UNCHANGED_SOURCE\n");
+    const folder = try std.fmt.allocPrint(a, "{s}/folder", .{root});
+    defer a.free(folder);
+    try std.Io.Dir.cwd().createDir(io, folder, .default_dir);
+    const link = try std.fmt.allocPrint(a, "{s}/dangling.txt", .{root});
+    defer a.free(link);
+    try std.Io.Dir.cwd().symLink(io, "missing-target.txt", link, .{});
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "UNCHANGED_SOURCE", 5000);
+    try sess.send("$");
+    try gridSettle(&sess, &grid, 80, 3000);
+    const before_row = grid.row;
+    const before_col = grid.col;
+    for ([_][]const u8{ "sp", "vs" }) |cmd| {
+        for ([_][]const u8{ "folder", "a.txt/child", "dangling.txt" }) |name| {
+            const keys = try std.fmt.allocPrint(a, ":{s} {s}\r", .{ cmd, name });
+            defer a.free(keys);
+            try sess.send(keys);
+            try gridWaitFor(&sess, &grid, if (std.mem.eql(u8, name, "folder")) "E17:" else "E484:", 5000);
+            try gridSettle(&sess, &grid, 80, 3000);
+            try std.testing.expectEqual(@as(usize, 1), splitStateCount(&grid, "UNCHANGED_SOURCE"));
+            try std.testing.expectEqual(before_row, grid.row);
+            try std.testing.expectEqual(before_col, grid.col);
+        }
+    }
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try std.Io.Dir.cwd().statFile(io, link, .{ .follow_symlinks = false })).kind);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "split file state: a new file buffer refuses an external file appearing before save" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "ORIGINAL_SOURCE\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "ORIGINAL_SOURCE", 5000);
+    try sess.send(":sp fresh.txt\r");
+    try gridWaitFor(&sess, &grid, "txt line 1/1", 5000);
+    try sess.send("iLOCAL_DRAFT");
+    try gridWaitFor(&sess, &grid, "INSERT", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try writeTestFile(io, root, "fresh.txt", "EXTERNAL_BYTES");
+    try sess.send(":w\r");
+    try gridWaitFor(&sess, &grid, "E13:", 5000);
+    try std.testing.expect(grid.contains("LOCAL_DRAFT"));
+    const path = try std.fmt.allocPrint(a, "{s}/fresh.txt", .{root});
+    defer a.free(path);
+    const bytes = try absFileText(io, a, path);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("EXTERNAL_BYTES", bytes);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "split file state: splitting an unnamed scratch does not name the sibling buffer" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "Find File", 5000);
+    try sess.send(":sp new.txt\r");
+    try gridWaitFor(&sess, &grid, "txt line 1/1", 5000);
+    try sess.send("iONLY_NEW_FILE");
+    try gridWaitFor(&sess, &grid, "INSERT", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":w\r");
+    try gridWaitFor(&sess, &grid, "written:", 5000);
+    try sess.send("\x17k:w\r");
+    try gridWaitFor(&sess, &grid, "E32:", 5000);
+    try sess.send(":e new.txt\r");
+    try gridSettle(&sess, &grid, 80, 3000);
+    try std.testing.expectEqual(@as(usize, 2), splitStateCount(&grid, "ONLY_NEW_FILE"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "split file state: nested Ex destinations share existing buffers without stealing focus" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }, [_][]const u8{ "A_UNIQUE\n", "B_UNIQUE\n", "C_UNIQUE\n" }) |name, bytes| try writeTestFile(io, root, name, bytes);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "A_UNIQUE", 5000);
+    try sess.send(":vs b.txt\r");
+    try gridWaitFor(&sess, &grid, "B_UNIQUE", 5000);
+    try sess.send(":sp c.txt\r");
+    try gridWaitFor(&sess, &grid, "C_UNIQUE", 5000);
+    const target = termFindText(&grid, "C_UNIQUE") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(target.col > 60 and target.row > 3);
+    try sess.send(":e a.txt\r");
+    try gridWaitGone(&sess, &grid, "C_UNIQUE", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    try std.testing.expectEqual(@as(usize, 2), splitStateCount(&grid, "A_UNIQUE"));
+    try std.testing.expect(grid.row > 3 and grid.col > 60);
+    try sess.send("iZ");
+    try gridWaitFor(&sess, &grid, "INSERT", 5000);
+    try gridSettle(&sess, &grid, 80, 3000);
+    try std.testing.expectEqual(@as(usize, 2), splitStateCount(&grid, "ZA_UNIQUE"));
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":e c.txt\r");
+    try gridWaitFor(&sess, &grid, "C_UNIQUE", 5000);
+    try std.testing.expect(grid.row > 3 and grid.col > 60);
+    try std.testing.expect(grid.contains("B_UNIQUE"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "command paths: exact file commands cycle filenames and open the selected destination" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "PATH_SOURCE_A\n");
+    try writeTestFile(io, root, "b.txt", "PATH_TARGET_B\n");
+    try writeTestFile(io, root, "c.txt", "PATH_TARGET_C\n");
+    for ([_][]const u8{ "vs", "sp", "e" }) |cmd| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "PATH_SOURCE_A", 5000);
+        const keys = try std.fmt.allocPrint(a, ":{s}\t", .{cmd});
+        defer a.free(keys);
+        try sess.send(keys);
+        const first = try std.fmt.allocPrint(a, ":{s} a.txt", .{cmd});
+        defer a.free(first);
+        try gridWaitFor(&sess, &grid, first, 5000);
+        try sess.send("\t");
+        const second = try std.fmt.allocPrint(a, ":{s} b.txt", .{cmd});
+        defer a.free(second);
+        try gridWaitFor(&sess, &grid, second, 5000);
+        // Completion changes only the command line, never opens a pane early.
+        try std.testing.expectEqual(@as(usize, 1), splitStateCount(&grid, "PATH_SOURCE_A"));
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "PATH_TARGET_B", 5000);
+        if (!std.mem.eql(u8, cmd, "e")) try std.testing.expect(grid.contains("PATH_SOURCE_A"));
+        if (std.mem.eql(u8, cmd, "vs")) {
+            const target = termFindText(&grid, "PATH_TARGET_B") orelse return error.TestUnexpectedResult;
+            try std.testing.expect(target.col > grid.cols / 2);
+        }
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "command paths: partial commands complete first and retain existing file arguments" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "PARTIAL_SOURCE_A\n");
+    try writeTestFile(io, root, "b.txt", "PARTIAL_TARGET_B\n");
+    for ([_]bool{ false, true }) |with_arg| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "PARTIAL_SOURCE_A", 5000);
+        if (with_arg) {
+            try sess.send(":vsp b.txt\t");
+            try gridWaitFor(&sess, &grid, ":vsplit b.txt", 5000);
+        } else {
+            try sess.send(":v\t");
+            try gridWaitFor(&sess, &grid, ":vsplit", 5000);
+            try std.testing.expect(!grid.contains(":vsplit a.txt"));
+            try sess.send("\t");
+            try gridWaitFor(&sess, &grid, ":vsplit a.txt", 5000);
+            try sess.send("\t");
+            try gridWaitFor(&sess, &grid, ":vsplit b.txt", 5000);
+        }
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "PARTIAL_TARGET_B", 5000);
+        try std.testing.expect(grid.contains("PARTIAL_SOURCE_A"));
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "command paths: directory absolute and home completion preserve Unicode paths" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "DIRECTORY_SOURCE_A\n");
+    const nested = try std.fs.path.join(a, &.{ root, "nested 空间" });
+    defer a.free(nested);
+    try std.Io.Dir.cwd().createDir(io, nested, .default_dir);
+    try writeTestFile(io, nested, "target.txt", "DIRECTORY_TARGET_B\n");
+    const home = try std.fmt.allocPrint(a, "HOME={s}", .{root});
+    defer a.free(home);
+    const absolute = try std.fmt.allocPrint(a, "{s}/", .{root});
+    defer a.free(absolute);
+    for ([_][]const u8{ "", absolute, "~/" }) |prefix| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, &.{home}, 30, 160, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 160);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "DIRECTORY_SOURCE_A", 5000);
+        const keys = try std.fmt.allocPrint(a, ":vs {s}nes\t", .{prefix});
+        defer a.free(keys);
+        try sess.send(keys);
+        const directory = try std.fmt.allocPrint(a, ":vs {s}nested 空间/", .{prefix});
+        defer a.free(directory);
+        try gridWaitFor(&sess, &grid, directory, 5000);
+        try sess.send("\t");
+        const target = try std.fmt.allocPrint(a, "{s}target.txt", .{directory});
+        defer a.free(target);
+        try gridWaitFor(&sess, &grid, target, 5000);
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "DIRECTORY_TARGET_B", 5000);
+        try std.testing.expect(grid.contains("DIRECTORY_SOURCE_A"));
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "command paths: edits invalidate cached suggestions and invalid paths leave input intact" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [128]u8 = undefined;
+    const root = try splitStateDir(io, &dir_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "CACHE_SOURCE_A\n");
+    try writeTestFile(io, root, "b.txt", "CACHE_TARGET_B\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "CACHE_SOURCE_A", 5000);
+    try sess.send(":vs\t");
+    try gridWaitFor(&sess, &grid, ":vs a.txt", 5000);
+    try sess.send("\x17b\t");
+    try gridWaitFor(&sess, &grid, ":vs b.txt", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":b\t");
+    try gridWaitFor(&sess, &grid, ":bnext", 5000);
+    try sess.send("\x17v\t");
+    try gridWaitFor(&sess, &grid, ":vsplit", 5000);
+    try sess.send("\t");
+    try gridWaitFor(&sess, &grid, ":vsplit a.txt", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":vs missing/no-match\t");
+    try gridWaitFor(&sess, &grid, ":vs missing/no-match", 5000);
+    try std.testing.expectEqual(@as(usize, 1), splitStateCount(&grid, "CACHE_SOURCE_A"));
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "NORMAL", 5000);
+    try sess.send(":vs b.txt\r");
+    try gridWaitFor(&sess, &grid, "CACHE_TARGET_B", 5000);
+    try std.testing.expect(grid.contains("CACHE_SOURCE_A"));
+    // Every offered canonical command must execute. Long quitall retains
+    // the ordinary dirty-buffer guard, even after completion cycling.
+    try sess.send("iDIRTY_");
+    try gridWaitFor(&sess, &grid, "DIRTY_CACHE_TARGET_B", 5000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try sess.send(":q\t\t");
+    try gridWaitFor(&sess, &grid, ":quitall", 5000);
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "E37", 5000);
+    try std.testing.expect(grid.contains("DIRTY_CACHE_TARGET_B"));
+    try std.testing.expect(grid.contains("CACHE_SOURCE_A"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "horizontal layout: one pane header and adjacent split headers own their source rows" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try splitStateDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "alpha.txt", "ALPHA_BODY\n");
+    try writeTestFile(io, root, "bravo.txt", "BRAVO_BODY\n");
+    for ([_][]const u8{ "sp", "vs" }) |cmd| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "alpha.txt" }, null, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "ALPHA_BODY", 8000);
+        const initial = aiFindCell(&grid, "ALPHA_BODY").?;
+        try std.testing.expectEqual(@as(usize, 1), initial.row);
+        try std.testing.expectEqual(initial.col, aiCellIndexOf(&grid, 0, "alpha.txt").?);
+        try std.testing.expect(rowContains(&grid, 0, "alpha.txt"));
+        try std.testing.expect(!grid.contains("Ask agent"));
+        const ex = try std.fmt.allocPrint(a, ":{s} bravo.txt\r", .{cmd});
+        defer a.free(ex);
+        try sess.send(ex);
+        try gridWaitFor(&sess, &grid, "BRAVO_BODY", 5000);
+        const alpha = aiFindCell(&grid, "ALPHA_BODY").?;
+        const bravo = aiFindCell(&grid, "BRAVO_BODY").?;
+        try std.testing.expect(rowContains(&grid, alpha.row - 1, "alpha.txt"));
+        try std.testing.expect(rowContains(&grid, bravo.row - 1, "bravo.txt"));
+        if (std.mem.eql(u8, cmd, "sp")) {
+            try std.testing.expect(bravo.row > alpha.row + 2);
+        } else {
+            try std.testing.expectEqual(alpha.row, bravo.row);
+            try std.testing.expect(bravo.col > grid.cols / 2);
+        }
+        try std.testing.expectEqual(@as(usize, 1), countInRow(&grid, alpha.row - 1, "alpha.txt"));
+        try std.testing.expectEqual(@as(usize, 1), countInRow(&grid, bravo.row - 1, "bravo.txt"));
+        try frame.expectNoHorizontalOverflow(&grid, grid.cols);
+        // A pane-local tab must focus that pane before selecting its
+        // buffer. Otherwise this click replaces Bravo in the focused pane
+        // with another view of Alpha and loses the independent destination.
+        const alpha_label = aiCellIndexOf(&grid, alpha.row - 1, "alpha.txt").?;
+        try mouseClickAt(&sess, alpha_label + 1, alpha.row - 1);
+        try sess.send("rZ");
+        try gridWaitFor(&sess, &grid, "ZLPHA_BODY", 5000);
+        try std.testing.expect(grid.contains("BRAVO_BODY"));
+        try std.testing.expectEqual(@as(usize, 1), splitStateCount(&grid, "ZLPHA_BODY"));
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "horizontal layout: auxiliary panes replace each other and restore navigator intent" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try splitStateDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "edit.txt", "AUXILIARY_BODY\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "edit.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "AUXILIARY_BODY", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try std.testing.expectEqualStrings(" ", aiCellText(&grid, 2, 0));
+    try sess.send("\x17l");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" a");
+    try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(!grid.contains("Files"));
+    try std.testing.expect(aiFindCell(&grid, "AUXILIARY_BODY").?.col < 10);
+    const tab_row = aiTabsRow(&grid);
+    try std.testing.expectEqual(@as(usize, 3), tab_row);
+    const tools_col = aiCellIndexOf(&grid, tab_row, "tools").?;
+    try mouseClickAt(&sess, tools_col + 1, tab_row);
+    try gridWaitFor(&sess, &grid, "no tool calls yet", 5000);
+    try std.testing.expectEqual(tab_row, aiTabsRow(&grid));
+    const chat_col = aiCellIndexOf(&grid, tab_row, "chat").?;
+    try mouseClickAt(&sess, chat_col + 1, tab_row);
+    try gridWaitFor(&sess, &grid, "Message thread", 5000);
+    try std.testing.expectEqual(tab_row, aiTabsRow(&grid));
+    try mouseClickAt(&sess, aiRailCol(grid.cols) + 5, aiPromptRow(grid.rows));
+    try sess.send("KEEP_AUX_DRAFT");
+    try gridWaitFor(&sess, &grid, "KEEP_AUX_DRAFT", 5000);
+    try sess.send("\x1b");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" a");
+    try gridWaitGone(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(grid.contains("Files"));
+    // Reopening Files from an open Agent replaces it, without leaving the
+    // editor underneath two auxiliary columns or discarding either model.
+    try sess.send(" a");
+    try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(grid.contains("KEEP_AUX_DRAFT"));
+    try sess.send("\x1b");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try std.testing.expect(!grid.contains("AGENTS"));
+    try std.testing.expect(grid.contains("AUXILIARY_BODY"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "horizontal layout: Agent-focus round trips retain hidden navigator and draft" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try splitStateDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "edit.txt", "FOCUS_BODY\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "edit.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "FOCUS_BODY", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try sess.send("\x17l a");
+    try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+    try sess.send("RETAINED_FOCUS_DRAFT");
+    try gridWaitFor(&sess, &grid, "RETAINED_FOCUS_DRAFT", 5000);
+    for (0..2) |_| {
+        try sess.send("\x1b");
+        try gridSettle(&sess, &grid, 80, 1000);
+        try sess.send("\x17A");
+        try gridWaitFor(&sess, &grid, "OZ", 5000);
+        try std.testing.expect(!grid.contains("Files"));
+        try sess.send("\x1b");
+        try gridSettle(&sess, &grid, 80, 1000);
+        try sess.send("\x17A");
+        try gridWaitGone(&sess, &grid, "OZ", 5000);
+        try std.testing.expect(!grid.contains("Files"));
+        try std.testing.expect(grid.contains("RETAINED_FOCUS_DRAFT"));
+    }
+    try sess.send("\x1b");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" a");
+    try gridWaitGone(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(grid.contains("Files"));
+    try std.testing.expect(grid.contains("FOCUS_BODY"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "horizontal layout: workspace switches retain each navigator intent beside a global Agent" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [160]u8 = undefined;
+    const root = try splitStateDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "edit.txt", "WORKSPACE_MAIN_BODY\n");
+    try writeTestFile(io, root, "other.txt", "WORKSPACE_OTHER_BODY\n");
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "edit.txt" }, null, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "WORKSPACE_MAIN_BODY", 8000);
+    try sess.send(" e");
+    try gridWaitFor(&sess, &grid, "Files", 5000);
+    try sess.send("\x17l a");
+    try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+    try sess.send("\x1b");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" \tn:e other.txt\r");
+    try gridWaitFor(&sess, &grid, "WORKSPACE_OTHER_BODY", 5000);
+    try std.testing.expect(grid.contains("AGENTS"));
+    try std.testing.expect(!grid.contains("Files"));
+    try sess.send(" a");
+    try gridWaitGone(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(!grid.contains("Files"));
+    try sess.send(" a");
+    try gridWaitFor(&sess, &grid, "AGENTS", 5000);
+    try sess.send("\x1b");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try sess.send(" \t[");
+    try gridWaitFor(&sess, &grid, "WORKSPACE_MAIN_BODY", 5000);
+    try std.testing.expect(grid.contains("AGENTS"));
+    try std.testing.expect(!grid.contains("Files"));
+    try sess.send(" a");
+    try gridWaitGone(&sess, &grid, "AGENTS", 5000);
+    try std.testing.expect(grid.contains("Files"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+// SGR default background (0 in Grid) exposes the terminal/desktop on
+// transparent terminals. Check the RGB on glyphs as well as blank cells:
+// a base fill does not make a later Segment inherit its background.
+fn expectDashboardSurface(grid: *Grid, tc: ThemeStyleCase, selected: ?[]const u8) !void {
+    const hit = if (selected) |name| aiFindCell(grid, name) orelse return error.TestUnexpectedResult else null;
+    var selected_end: usize = 0;
+    if (hit) |h| {
+        selected_end = grid.cols;
+        while (selected_end > h.col and std.mem.trim(u8, frame.cellText(grid, h.row, selected_end - 1), " ").len == 0) selected_end -= 1;
+    }
+    for (1..grid.rows - 1) |r| {
+        for (0..grid.cols) |c| {
+            const selected_cell = if (hit) |h| r == h.row and c >= h.col - 4 and c < selected_end else false;
+            try frame.expectCellBg(grid, r, c, if (selected_cell) tc.bg_sel else tc.bg);
+        }
+    }
+    if (hit) |h| try frame.expectRegionFg(grid, .{ .top = h.row, .bottom = h.row, .left = h.col, .right = selected_end - 1 }, tc.fg);
+}
+
+fn backgroundTestHome(io: Io, a: std.mem.Allocator, root: []const u8, theme_name: []const u8) ![]u8 {
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    errdefer a.free(home);
+    const cache = try std.fs.path.join(a, &.{ home, ".cache", "oz" });
+    defer a.free(cache);
+    try std.Io.Dir.cwd().createDirPath(io, cache);
+    try writeTestFile(io, cache, "theme", theme_name);
+    return home;
+}
+
+test "opaque background: Dashboard glyphs and recent selections use themed surfaces" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for (theme_style_cases) |tc| {
+        for ([_]u16{ 80, 120 }) |cols| {
+            var root_buf: [128]u8 = undefined;
+            const root = try aiMockDir(io, &root_buf);
+            defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+            const home = try backgroundTestHome(io, a, root, tc.name);
+            defer a.free(home);
+            const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+            defer a.free(env);
+            const cache = try std.fs.path.join(a, &.{ home, ".cache", "oz" });
+            defer a.free(cache);
+            const names = [_][]const u8{ "first.zig", "second.rs", "中文.md" };
+            var paths: [3][]u8 = undefined;
+            var paths_len: usize = 0;
+            defer for (paths[0..paths_len]) |p| a.free(p);
+            var recent = std.ArrayList(u8).empty;
+            defer recent.deinit(a);
+            for (names, 0..) |name, i| {
+                paths[i] = try std.fs.path.join(a, &.{ root, name });
+                paths_len += 1;
+                try writeTestFile(io, root, name, "BACKGROUND_RECENT_BODY\n");
+                try recent.appendSlice(a, paths[i]);
+                try recent.append(a, '\n');
+            }
+            try writeTestFile(io, cache, "recent", recent.items);
+            {
+                var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, &.{env}, 24, cols, root);
+                defer sess.close();
+                defer killPid(sess.pid);
+                var grid = try Grid.initSizedCols(a, 24, cols);
+                defer grid.deinit(a);
+                try gridWaitFor(&sess, &grid, paths[2], 8000);
+                try gridSettle(&sess, &grid, 50, 2000);
+                try expectDashboardSurface(&grid, tc, paths[0]);
+                for ([_]usize{ 1, 2, 1, 0 }, [_][]const u8{ "j", "j", "k", "k" }) |selection, key| {
+                    try sess.send(key);
+                    const row = aiFindCell(&grid, paths[selection]).?.row;
+                    try gridWaitRowContains(&sess, &grid, row, "▸", 4000);
+                    try gridSettle(&sess, &grid, 50, 2000);
+                    try expectDashboardSurface(&grid, tc, paths[selection]);
+                }
+                try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit("q"));
+            }
+            try writeTestFile(io, cache, "recent", "");
+            {
+                var sess = try Session.spawnEnvSizeCwd(io, &.{oz_exe_path}, &.{env}, 24, cols, root);
+                defer sess.close();
+                defer killPid(sess.pid);
+                var grid = try Grid.initSizedCols(a, 24, cols);
+                defer grid.deinit(a);
+                try gridWaitFor(&sess, &grid, "Recent:", 8000);
+                try gridSettle(&sess, &grid, 50, 2000);
+                try expectDashboardSurface(&grid, tc, null);
+                try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit("q"));
+            }
+        }
+    }
+}
+
+test "opaque background: blame inherits cursor surface through wrapping moves and splits" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cursor_bgs = [_]u32{ packRgb(0x2a, 0x2a, 0x37), packRgb(0x18, 0x18, 0x25), packRgb(0xe6, 0xe4, 0xd9) };
+    for (theme_style_cases, cursor_bgs) |tc, cursor_bg| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        _ = try runCmdCapture(io, a, &.{ "git", "init", "-q", "-b", "main" }, root);
+        _ = try runCmdCapture(io, a, &.{ "git", "config", "user.email", "test@oz.invalid" }, root);
+        _ = try runCmdCapture(io, a, &.{ "git", "config", "user.name", "BG_MARK" }, root);
+        var source = std.ArrayList(u8).empty;
+        defer source.deinit(a);
+        try source.appendSlice(a, "中\t");
+        for (0..18) |_| try source.appendSlice(a, "wrap ");
+        try source.appendSlice(a, "END_A\nSECOND_LINE\n");
+        try writeTestFile(io, root, "source.txt", source.items);
+        _ = try runCmdCapture(io, a, &.{ "git", "add", "source.txt" }, root);
+        _ = try runCmdCapture(io, a, &.{ "git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "background fixture" }, root);
+        const head = try runCmdCapture(io, a, &.{ "git", "rev-parse", "HEAD" }, root);
+        defer a.free(head);
+        try std.testing.expect(head.len >= 40);
+        const home = try backgroundTestHome(io, a, root, tc.name);
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        for ([_]u16{ 80, 120 }) |cols| {
+            var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 30, cols, root);
+            defer sess.close();
+            defer killPid(sess.pid);
+            var grid = try Grid.initSizedCols(a, 30, cols);
+            defer grid.deinit(a);
+            try gridWaitFor(&sess, &grid, "BG_MARK", 10000);
+            try gridSettle(&sess, &grid, 50, 2000);
+            const before = aiFindCell(&grid, "BG_MARK").?;
+            try frame.expectRegionBg(&grid, .{ .top = before.row, .bottom = before.row, .left = before.col - 1, .right = grid.cols - 1 }, cursor_bg);
+            try sess.send("j");
+            try gridWaitPosition(&sess, &grid, 2, 0, 5000);
+            try gridWaitFor(&sess, &grid, "BG_MARK", 10000);
+            try gridSettle(&sess, &grid, 50, 2000);
+            const moved = aiFindCell(&grid, "BG_MARK").?;
+            try std.testing.expect(moved.row != before.row);
+            try frame.expectRegionBg(&grid, .{ .top = moved.row, .bottom = moved.row, .left = moved.col - 1, .right = grid.cols - 1 }, cursor_bg);
+            try frame.expectRegionBg(&grid, .{ .top = before.row, .bottom = before.row, .left = before.col - 1, .right = grid.cols - 1 }, tc.bg);
+            try sess.send(":vs\r");
+            try gridSettle(&sess, &grid, 100, 2000);
+            try gridWaitFor(&sess, &grid, "BG_MARK", 10000);
+            const split = aiFindCell(&grid, "BG_MARK").?;
+            try std.testing.expect(split.col > grid.cols / 2);
+            try frame.expectRegionBg(&grid, .{ .top = split.row, .bottom = split.row, .left = split.col - 1, .right = grid.cols - 1 }, cursor_bg);
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+        }
+    }
+}
+
+// Search workflow assertions use the real command-line input route and ANSI
+// cell colors; saved-byte checks catch commands/pastes leaking into the buffer.
+test "search workflow: yank register and Ctrl-v paste into the search prompt" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const source = "needle first\nneedle second\n";
+    try writeTestFile(io, root, "source.txt", source);
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("yiw/\x12\"");
+    try gridWaitRowContains(&sess, &grid, 23, "/needle", 4000);
+    try sess.send("\r");
+    try gridWaitPosition(&sess, &grid, 2, 0, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send("/\x16");
+    try gridWaitRowContains(&sess, &grid, 23, "/needle", 4000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(source, saved);
+}
+
+test "search workflow: bracketed and OSC clipboard paste stay atomic in command mode" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const source = "needle first\nneedle second\n";
+    try writeTestFile(io, root, "source.txt", source);
+    try writeTestFile(io, root, "target space.txt", "TARGET_COMMAND_PASTE\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 100, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 100);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("/\x1b[200~needle\x1b[201~");
+    try gridWaitRowContains(&sess, &grid, 23, "/needle", 4000);
+    try sess.send("\r");
+    try gridWaitPosition(&sess, &grid, 2, 0, 4000);
+    // A multiline paste is input data, never Enter/Esc or Ex commands.
+    try sess.send("/\x1b[200~needle\r\n:qa!\r\n\x1b[201~");
+    try gridWaitRowContains(&sess, &grid, 23, "/needle :qa!", 4000);
+    try std.testing.expect(try sess.tryWaitExit() == null);
+    try sess.send("\x1b");
+    try gridWaitRowContains(&sess, &grid, 23, "[NORMAL]", 4000);
+    try sess.send("/");
+    // OSC52 clipboard reply carrying base64("needle").
+    try sess.send("\x1b]52;c;bmVlZGxl\x1b\\");
+    try gridWaitRowContains(&sess, &grid, 23, "/needle", 4000);
+    try sess.send("\x1b");
+    try gridWaitRowContains(&sess, &grid, 23, "[NORMAL]", 4000);
+    try sess.send(":e \x1b[200~target space.txt\x1b[201~\r");
+    try gridWaitFor(&sess, &grid, "TARGET_COMMAND_PASTE", 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    const saved = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(source, saved);
+}
+
+test "search workflow: incremental colors update and Escape restores origin and previous search" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "source.txt", "alpha one alpha two\nbeta\nalpha three\n");
+        const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        const first = aiFindCell(&grid, "alpha one").?;
+        const second = aiFindCell(&grid, "alpha two").?;
+        try sess.send("/alph");
+        try gridWaitRowContains(&sess, &grid, 23, "/alph", 4000);
+        try gridSettle(&sess, &grid, 40, 1000);
+        try frame.expectCellBg(&grid, first.row, first.col, packRgb(0x33, 0x3a, 0x4e));
+        try frame.expectCellBg(&grid, second.row, second.col, packRgb(0x6a, 0x5d, 0x4a));
+        try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+        try sess.send("z");
+        try gridWaitRowContains(&sess, &grid, 23, "[0/0]", 4000);
+        try frame.expectCellBg(&grid, first.row, first.col, packRgb(0x2a, 0x2a, 0x37));
+        try sess.send("\x7f");
+        try gridWaitRowContains(&sess, &grid, 23, "/alph", 4000);
+        try gridSettle(&sess, &grid, 40, 1000);
+        try frame.expectCellBg(&grid, second.row, second.col, packRgb(0x6a, 0x5d, 0x4a));
+        try sess.send("a\r");
+        try gridWaitPosition(&sess, &grid, 1, 10, 4000);
+        try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+        try sess.send("/beta");
+        try gridWaitRowContains(&sess, &grid, 23, "/beta", 4000);
+        try sess.send("\x1b");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+        try gridWaitPosition(&sess, &grid, 1, 10, 4000);
+        try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+        try sess.send("n");
+        try gridWaitPosition(&sess, &grid, 3, 0, 4000);
+        try gridWaitRowContains(&sess, &grid, 23, "[3/3]", 4000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "search workflow: counts wrap both ways and Space-h clears without eating the next key" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "alpha alpha\nalpha third\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("/alpha\r");
+    try gridWaitPosition(&sess, &grid, 1, 6, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+    try sess.send("n");
+    try gridWaitPosition(&sess, &grid, 2, 0, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[3/3]", 4000);
+    try sess.send("n");
+    try gridWaitPosition(&sess, &grid, 1, 0, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/3]", 4000);
+    try sess.send("N");
+    try gridWaitPosition(&sess, &grid, 2, 0, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[3/3]", 4000);
+    try sess.send(" h");
+    try gridWaitGone(&sess, &grid, "[3/3]", 4000);
+    const match = aiFindCell(&grid, "alpha third").?;
+    try frame.expectCellBg(&grid, match.row, match.col, packRgb(0x2a, 0x2a, 0x37));
+    try sess.send("k");
+    try gridWaitPosition(&sess, &grid, 1, 0, 4000);
+    try sess.send("n");
+    try gridWaitPosition(&sess, &grid, 1, 6, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+    try sess.send(":noh\r");
+    try gridWaitGone(&sess, &grid, "[2/3]", 4000);
+    try sess.send("/\r"); // Empty Enter repeats the remembered query.
+    try gridWaitPosition(&sess, &grid, 2, 0, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[3/3]", 4000);
+    try sess.send("?alpha\r");
+    try gridWaitPosition(&sess, &grid, 1, 6, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/3]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "highlight stability: typing slice brackets preserves untouched function parameter and bracket colors" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const source =
+        \\const std = @import("std");
+        \\const Stdio = struct {
+        \\    pub fn read_lines(self: *Stdio, allocator: std.mem.Allocator) ![][]u8 {
+        \\        var lines: std.ArrayList()
+        \\        while (try self.reader().takeDelimiter('\n')) |line| {}
+        \\    }
+        \\};
+        \\pub fn main(init: std.process.Init) !void {
+        \\    const result = count_lines(init.io);
+        \\    std.debug.print("{d}\n", .{result});
+        \\}
+        \\pub fn count_lines(reader: Io.File.Reader) !usize {
+        \\    var total: usize = 0;
+        \\    while (try reader.takeDelimiter('\n')) |_| { total += 1; }
+        \\    return total;
+        \\}
+        \\
+    ;
+    try writeTestFile(io, root, "source.zig", source);
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.zig" }, &.{env}, 24, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try gridWaitFor(&sess, &grid, "count_lines(reader", 5000);
+    const needles = [_][]const u8{ "allocator: std", "main(init", "init: std", "count_lines(init", "print(\"", "reader: Io", "!void {" };
+    var colors: [needles.len]u32 = undefined;
+    for (needles, 0..) |needle, i| {
+        const hit = aiFindCell(&grid, needle).?;
+        colors[i] = frame.cellFg(&grid, hit.row, hit.col + (if (i + 1 == needles.len) @as(usize, 6) else 0));
+    }
+    try std.testing.expect(colors[1] != colors[2]); // function != parameter
+    try sess.send(":4\r$i");
+    try gridWaitFor(&sess, &grid, "[INSERT]", 4000);
+    for ([_][]const u8{ "[", "]u8", ") = .empty;" }) |keys| {
+        try sess.send(keys);
+        try gridSettle(&sess, &grid, 100, 2000);
+        for (needles, colors, 0..) |needle, color, i| {
+            const hit = aiFindCell(&grid, needle) orelse return error.TestUnexpectedResult;
+            const col = hit.col + (if (i + 1 == needles.len) @as(usize, 6) else 0);
+            if (frame.cellFg(&grid, hit.row, col) != color) std.debug.print("unchanged '{s}' changed color after '{s}'\n", .{ needle, keys });
+            try frame.expectRegionFg(&grid, .{ .top = hit.row, .bottom = hit.row, .left = col, .right = col }, color);
+        }
+    }
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "search workflow: UTF-8 editing history and Ctrl-c restore a scrolled search origin" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var source = std.ArrayList(u8).empty;
+    defer source.deinit(a);
+    try source.appendSlice(a, "ORIGIN 中文 中文\n");
+    for (0..45) |_| try source.appendSlice(a, "padding\n");
+    try source.appendSlice(a, "FAR_TARGET\n");
+    try writeTestFile(io, root, "source.txt", source.items);
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("/中文");
+    try gridWaitRowContains(&sess, &grid, 23, "/中文", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    try sess.send("\x7f");
+    try gridWaitRowContains(&sess, &grid, 23, "/中", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    try sess.send("文\r");
+    try gridWaitPosition(&sess, &grid, 1, 7, 4000);
+    try sess.send("/FAR_TARGET");
+    try gridWaitFor(&sess, &grid, "FAR_TARGET", 4000);
+    try std.testing.expect(!grid.contains("ORIGIN"));
+    try sess.send("\x03");
+    try gridWaitPosition(&sess, &grid, 1, 7, 4000);
+    try gridWaitFor(&sess, &grid, "ORIGIN", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    try sess.send("n");
+    try gridWaitPosition(&sess, &grid, 1, 12, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send("/\x1b[A"); // Search history selection also previews.
+    try gridWaitRowContains(&sess, &grid, 23, "/中文", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    try sess.send("\r");
+    try gridWaitPosition(&sess, &grid, 1, 7, 4000);
+    // A query wider than the terminal keeps the input cursor visible and
+    // reserves a separate, non-overlapping count at the right.
+    try sess.send("/");
+    for (0..100) |_| try sess.send("中");
+    try gridWaitRowContains(&sess, &grid, 23, "[0/0]", 5000);
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(usize, 23), grid.row);
+    try std.testing.expect(grid.col < 74);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(source.items, saved);
+}
+
+test "search workflow: revision counts follow edits undo and independent split buffers" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "a.txt", "alpha alpha\n");
+    try writeTestFile(io, root, "b.txt", "alpha only\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, &.{env}, 24, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("/alpha\r");
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send("x");
+    try gridWaitFor(&sess, &grid, "alpha lpha", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[0/1]", 4000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "alpha alpha", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send(":vs b.txt\r");
+    try gridWaitFor(&sess, &grid, "alpha only", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/1]", 4000);
+    try sess.send("nN");
+    try gridWaitRowContains(&sess, &grid, 23, "[1/1]", 4000);
+    try sess.send("\x17h");
+    try gridWaitPosition(&sess, &grid, 1, 6, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send("\x17l/missing\r");
+    try gridWaitRowContains(&sess, &grid, 23, "[0/0]", 4000);
+    try gridWaitFor(&sess, &grid, "pattern not found", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "search workflow: highlights and counts include matches after the old 128-per-line limit" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var source = std.ArrayList(u8).empty;
+    defer source.deinit(a);
+    for (0..140) |_| try source.appendSlice(a, "x ");
+    try source.appendSlice(a, "END\n");
+    try writeTestFile(io, root, "source.txt", source.items);
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("$?x\r");
+    try gridWaitPosition(&sess, &grid, 1, 278, 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[140/140]", 4000);
+    const last = aiFindCell(&grid, "x END").?;
+    try frame.expectCellBg(&grid, last.row, last.col, packRgb(0x6a, 0x5d, 0x4a));
+    try sess.send(" h");
+    try gridWaitGone(&sess, &grid, "[140/140]", 4000);
+    try frame.expectCellBg(&grid, last.row, last.col, packRgb(0x2a, 0x2a, 0x37));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "search workflow: linewise internal register stays distinct from an external clipboard" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "wl-copy", "#!/bin/sh\n/bin/cat > \"$OZ_TEST_CLIPBOARD\"\n");
+    try aiWriteFile(io, root, "wl-paste", "#!/bin/sh\n/bin/cat \"$OZ_TEST_CLIPBOARD\"\n");
+    for ([_][]const u8{ "wl-copy", "wl-paste" }) |name| {
+        const path = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(path);
+        const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer f.close(io);
+        try f.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    }
+    const source = "alpha\nalpha\nbeta\n";
+    try writeTestFile(io, root, "source.txt", source);
+    try aiWriteFile(io, root, "clipboard", "old external text");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const home_env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(home_env);
+    const path_env = try std.fmt.allocPrint(a, "PATH={s}:/usr/bin:/bin", .{root});
+    defer a.free(path_env);
+    const clip_env = try std.fmt.allocPrint(a, "OZ_TEST_CLIPBOARD={s}/clipboard", .{root});
+    defer a.free(clip_env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ home_env, path_env, clip_env, "WAYLAND_DISPLAY=oz-fixture" }, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("yy/");
+    // Wait for actual command mode; a slash also occurs in Normal's
+    // line 1/4 metadata and would let this write race the preceding yy.
+    try gridWaitGone(&sess, &grid, "[NORMAL]", 4000);
+    const yanked = try aiReadFile(io, a, root, "clipboard");
+    defer a.free(yanked);
+    try std.testing.expectEqualStrings("alpha\n", yanked);
+    try aiWriteFile(io, root, "clipboard", "beta\n");
+    try sess.send("\x12\"");
+    try gridWaitRowContains(&sess, &grid, 23, "/alpha", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[2/2]", 4000);
+    try sess.send("\r/\x16");
+    try gridWaitRowContains(&sess, &grid, 23, "/beta", 4000);
+    try gridWaitRowContains(&sess, &grid, 23, "[1/1]", 4000);
+    try sess.send("\r/\x12+");
+    try gridWaitRowContains(&sess, &grid, 23, "/beta", 4000);
+    try sess.send("\x1b");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+    const saved = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(source, saved);
+}
+
+test "search workflow: literal text after expanded tabs and wide glyphs receives the correct colors" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "中\tneedle needle\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 24, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send("/needle");
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    const first = aiFindCell(&grid, "needle needle").?;
+    try frame.expectCellBg(&grid, first.row, first.col, packRgb(0x6a, 0x5d, 0x4a));
+    try frame.expectCellBg(&grid, first.row, first.col + 7, packRgb(0x33, 0x3a, 0x4e));
+    try sess.send("\r");
+    try gridWaitRowContains(&sess, &grid, 23, "[1/2]", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent input: caret, bracketed paste, word editing and window focus through the PTY" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "source.txt", "BUFFER\n");
+        const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 30, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, cols);
+        defer grid.deinit(a);
+        const row = aiPromptRow(30);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(" aabc\x1b[DX");
+        try gridWaitRowContains(&sess, &grid, row, "❯ abXc", 4000);
+        try sess.send("\x1b[H+\x1b[F!\x01\x04\x05\x7f");
+        try gridWaitRowContains(&sess, &grid, row, "❯ abXc ", 4000);
+        try sess.send("\x15你好\x1b[DX");
+        try gridWaitRowContains(&sess, &grid, row, "❯ 你X好", 4000);
+        try gridSettle(&sess, &grid, 60, 1000);
+        try std.testing.expectEqual(aiRailCol(cols) + 4 + 3, grid.col);
+        try sess.send("\x02\x1b[3~\x1b[200~p\r\nq\tr\x1b[201~");
+        try gridWaitRowContains(&sess, &grid, row, "❯ 你p q    r好", 4000);
+        try sess.send("\x01\x0bone two!\x1bbX\x1bfY");
+        try gridWaitRowContains(&sess, &grid, row, "❯ one XtwoY!", 4000);
+        try sess.send("\x1b[1;5D\x1bd\x19\x1b[1;5C\x1b\x7f");
+        try gridWaitRowContains(&sess, &grid, row, "❯ one ", 4000);
+        try gridWaitGone(&sess, &grid, "XtwoY", 4000);
+        try sess.send("\x15one\x02X\x0etwo\x1b[5;5~Y");
+        try gridWaitRowContains(&sess, &grid, row, "❯ onXYe", 4000);
+        try sess.send("\x1b[6;5~\x06!");
+        try gridWaitRowContains(&sess, &grid, row, "❯ two!", 4000);
+        try sess.send("\x17gZ");
+        try gridWaitRowContains(&sess, &grid, row, "❯ two!Z", 4000);
+        try sess.send("\x15abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\x1b[H^");
+        try gridWaitRowContains(&sess, &grid, row, "❯ ^abcde", 4000);
+        try gridWaitRowContains(&sess, &grid, row, "…", 4000);
+        try gridSettle(&sess, &grid, 60, 1000);
+        try std.testing.expectEqual(aiRailCol(cols) + 5, grid.col);
+        try frame.expectNoHorizontalOverflow(&grid, cols);
+        try sess.send("\x0b");
+        try gridWaitGone(&sess, &grid, "abcde", 4000);
+        // Clicking the editor leaves the Agent visible at either breakpoint.
+        try mouseClickAt(&sess, 4, 1);
+        try aiWaitRailFocus(&sess, &grid, aiRailCol(cols), false, 4000);
+        try sess.send("\x17");
+        try gridWaitRowContains(&sess, &grid, 29, "Ctrl-w …", 4000);
+        try sess.send("lL");
+        try gridWaitRowContains(&sess, &grid, row, "❯ ^L", 4000);
+        try sess.send("\x17h");
+        if (cols < 90) try gridWaitGone(&sess, &grid, "AGENTS", 4000) else try aiWaitRailFocus(&sess, &grid, aiRailCol(cols), false, 4000);
+        try sess.send("0iword \x17OK\x1b");
+        try gridWaitFor(&sess, &grid, "OKBUFFER", 4000);
+        try sess.send("\x17a");
+        try gridWaitFor(&sess, &grid, "Ctrl-w a input", 4000);
+        try sess.send("\x17aR");
+        try gridWaitRowContains(&sess, &grid, row, "❯ ^LR", 4000);
+        try mouseClickAt(&sess, 4, 1);
+        try aiWaitRailFocus(&sess, &grid, aiRailCol(cols), false, 4000);
+        try sess.send("\x17wW");
+        try gridWaitRowContains(&sess, &grid, row, "❯ ^LRW", 4000);
+        try sess.send("\x17h");
+        try gridSettle(&sess, &grid, 60, 1000);
+        if (cols == 120) {
+            // A buffer on the right wins over the Agent until we reach the edge.
+            try writeTestFile(io, root, "right.txt", "SIDE\n");
+            try sess.send(":w\r:vs right.txt\r");
+            try gridWaitFor(&sess, &grid, "SIDE", 4000);
+            try sess.send("\x17h\x17l0iR-\x1b");
+            try gridWaitFor(&sess, &grid, "R-SIDE", 4000);
+            try sess.send("\x17lS");
+            try gridWaitRowContains(&sess, &grid, row, "❯ ^LRWS", 4000);
+            try sess.send("\x17h:wq\r");
+            try gridWaitGone(&sess, &grid, "R-SIDE", 4000);
+            const right = try aiReadFile(io, a, root, "right.txt");
+            defer a.free(right);
+            try std.testing.expectEqualStrings("R-SIDE\n", right);
+        }
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try aiReadFile(io, a, root, "source.txt");
+        defer a.free(saved);
+        try std.testing.expectEqualStrings("OKBUFFER\n", saved);
+    }
+}
+
+test "agent workflow: Ctrl-w leaves prompt or rail without consuming editor input or losing drafts" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |cols| {
+        for ([_]bool{ false, true }) |rail| {
+            var root_buf: [128]u8 = undefined;
+            const root = try aiMockDir(io, &root_buf);
+            defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+            try writeTestFile(io, root, "source.txt", "BUFFER_ALPHA\n");
+            const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+            defer a.free(home);
+            const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+            defer a.free(env);
+            var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 30, cols, root);
+            defer sess.close();
+            defer killPid(sess.pid);
+            var grid = try Grid.initSizedCols(a, 30, cols);
+            defer grid.deinit(a);
+            try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+            try sess.send(" aRETAIN_DRAFT");
+            try gridWaitFor(&sess, &grid, "RETAIN_DRAFT", 4000);
+            if (rail) {
+                try sess.send("\t");
+                try aiWaitRailFocus(&sess, &grid, aiRailCol(cols), true, 4000);
+            }
+            try sess.send("\x17hiEDIT");
+            try gridWaitFor(&sess, &grid, "EDITBUFFER_ALPHA", 4000);
+            try sess.send("\x1b");
+            try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+            try sess.send("\x17a\r");
+            try gridWaitFor(&sess, &grid, "RETAIN_DRAFT", 4000);
+            try sess.send("\x17w");
+            try gridSettle(&sess, &grid, 80, 1000);
+            try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+            const saved = try aiReadFile(io, a, root, "source.txt");
+            defer a.free(saved);
+            try std.testing.expectEqualStrings("EDITBUFFER_ALPHA\n", saved);
+        }
+    }
+}
+
+test "agent workflow: floating terminal covers Agent cells and pointer hits follow its layer" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]u16{ 120, 80 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "source.txt", "TERMINAL_UNDERLAY\n");
+        const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, "SHELL=/bin/sh" }, 30, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(" aDRAFT_UNDER_TERMINAL");
+        try gridWaitFor(&sess, &grid, "DRAFT_UNDER_TERMINAL", 4000);
+        if (cols == 120) {
+            try sess.send("\x1b");
+            try gridSettle(&sess, &grid, 80, 1000);
+        }
+        try sess.send("\x1br");
+        const box = try termWaitBox(&sess, &grid, 8000);
+        try std.testing.expect(box.right > aiRailCol(cols));
+        // The right rule lies inside the Agent area: it must be complete.
+        try std.testing.expectEqualStrings("╮", frame.cellText(&grid, box.top, box.right));
+        try std.testing.expectEqualStrings("╯", frame.cellText(&grid, box.bottom, box.right));
+        // Click outside the float to blur it. Clicking the covered Agent region
+        // must focus the terminal, not an underlying thread/prompt target.
+        try termClickEditor(&sess, &grid);
+        try mouseClickAt(&sess, box.right - 2, box.top + 2);
+        try sess.send("printf 'LAYER%s\\n' _POINTER_OK\r");
+        try gridWaitFor(&sess, &grid, "LAYER_POINTER_OK", 5000);
+        try sess.send("\x1br");
+        try gridWaitGone(&sess, &grid, "oz terminal", 4000);
+        try gridWaitFor(&sess, &grid, "AGENTS", 4000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "agent workflow: local model commands route each thread independently and preserve drafts" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "THREAD_CONFIG_BODY\n");
+    try aiWriteFile(io, root, "stream.sse", "data: {\"choices\":[{\"delta\":{\"content\":\"CONFIG_RESPONSE\"}}]}\n\ndata: [DONE]\n\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    const mock_env = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+    defer a.free(mock_env);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock_env, "OZ_AI_MODEL=model-default" }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" a/model model-alpha\r");
+    try gridWaitFor(&sess, &grid, "model: model-alpha", 4000);
+    const unexpected = aiReadFile(io, a, root, "request.json");
+    if (unexpected) |bytes| {
+        a.free(bytes);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.FileNotFound, err);
+    try sess.send("first message\r");
+    try gridWaitFor(&sess, &grid, "CONFIG_RESPONSE", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    const first = try aiReadFile(io, a, root, "request.json");
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"model\":\"model-alpha\"") != null);
+    try sess.send("DRAFT_A\x0e/model model-beta\r");
+    try gridWaitFor(&sess, &grid, "model: model-beta", 4000);
+    try sess.send("second message\r");
+    try gridWaitFor(&sess, &grid, "CONFIG_RESPONSE", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    const second = try aiReadFile(io, a, root, "request.json");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"model\":\"model-beta\"") != null);
+    try sess.send("DRAFT_B\x1b[5;5~"); // Ctrl-PageUp: previous thread.
+    try gridWaitFor(&sess, &grid, "DRAFT_A", 4000);
+    try gridWaitFor(&sess, &grid, "model-alpha", 4000);
+    try sess.send("\x1b[6;5~");
+    try gridWaitFor(&sess, &grid, "DRAFT_B", 4000);
+    try gridWaitFor(&sess, &grid, "model-beta", 4000);
+    try sess.send("\x17h");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent workflow: per-thread ACP sessions survive switches and backend replacement closes only its own client" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "ACP_PROFILE_BODY\n");
+    try aiWriteFile(io, root, "stream.sse", "data: {\"choices\":[{\"delta\":{\"content\":\"NATIVE_PROFILE_RESPONSE\"}}]}\n\ndata: [DONE]\n\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    const mock_env = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+    defer a.free(mock_env);
+    var script_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const script_len = try std.Io.Dir.cwd().realPathFile(io, "test/fixtures/acp_agent.py", &script_buf);
+    const json = try std.json.Stringify.valueAlloc(a, &[_][]const u8{ "python3", script_buf[0..script_len], "normal" }, .{});
+    defer a.free(json);
+    const command = try std.fmt.allocPrint(a, "/agent acp {s}\r", .{json});
+    defer a.free(command);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock_env, "OZ_AI_MODEL=native-model" }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" a");
+    try sess.send(command);
+    try gridWaitFor(&sess, &grid, "agent: acp", 4000);
+    try sess.send("one\r");
+    try gridWaitFor(&sess, &grid, "ACP_REPLY_1", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try sess.send("\x0e");
+    try sess.send(command);
+    try gridWaitFor(&sess, &grid, "agent: acp", 4000);
+    try sess.send("two\r");
+    try gridWaitFor(&sess, &grid, "ACP_REPLY_1", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try std.testing.expect(!grid.contains("ACP_REPLY_2"));
+    try sess.send("/thread 1\rthree\r");
+    try gridWaitFor(&sess, &grid, "ACP_REPLY_2", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try sess.send("/agent builtin\r");
+    try gridWaitFor(&sess, &grid, "agent: builtin", 4000);
+    try sess.send("native\r");
+    try gridWaitFor(&sess, &grid, "NATIVE_PROFILE_RESPONSE", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try sess.send("/thread 2\rfour\r");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 4000);
+    try gridWaitGone(&sess, &grid, "NATIVE_PROFILE_RESPONSE", 4000);
+    try gridWaitFor(&sess, &grid, "ACP_REPLY_2", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try std.testing.expect(!grid.contains("NATIVE_PROFILE_RESPONSE"));
+    try sess.send("\x17h");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent workflow: barrier-controlled ACP A finishes after B without mixing or cancelling background work" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "BACKGROUND_BARRIER_BODY\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var script_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const script_len = try std.Io.Dir.cwd().realPathFile(io, "test/fixtures/acp_agent.py", &script_buf);
+    const script = script_buf[0..script_len];
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" a");
+    for ([_][]const u8{ "A", "B" }) |label| {
+        if (std.mem.eql(u8, label, "B")) try sess.send("\x0e");
+        const argv = try std.json.Stringify.valueAlloc(a, &[_][]const u8{ "python3", script, "barrier", root, label }, .{});
+        defer a.free(argv);
+        const command = try std.fmt.allocPrint(a, "/agent acp {s}\r", .{argv});
+        defer a.free(command);
+        try sess.send(command);
+        try gridWaitFor(&sess, &grid, "agent: acp", 4000);
+        try sess.send("start\r");
+        const ready = try std.fmt.allocPrint(a, "{s}-ready-1", .{label});
+        defer a.free(ready);
+        try waitBarrierMarker(io, a, root, ready, 6000);
+        if (std.mem.eql(u8, label, "A")) {
+            try gridWaitFor(&sess, &grid, "START_A_1", 4000);
+            // A is definitely still blocked when B starts. A local attempt
+            // to replace its backend must leave its ACP process/session alive.
+            try sess.send("/agent builtin\r");
+            try gridWaitFor(&sess, &grid, "current thread is busy", 4000);
+        }
+    }
+    try waitBarrierMarker(io, a, root, "B-done-1", 6000);
+    try gridWaitFor(&sess, &grid, "FINISH_B_1", 4000);
+    try std.testing.expect(!grid.contains("FINISH_A_1"));
+    // Release A only after B's real terminal response, not after a sleep.
+    try aiWriteFile(io, root, "release-A-1", "release\n");
+    try waitBarrierMarker(io, a, root, "A-done-1", 6000);
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expect(aiRowContains(&grid, aiWorkboxHeaderRow(&grid), "thread 2"));
+    try std.testing.expect(!grid.contains("FINISH_A_1"));
+    try sess.send("\x1b[5;5~");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 1", 4000);
+    try gridWaitFor(&sess, &grid, "FINISH_A_1", 4000);
+    try std.testing.expect(!grid.contains("FINISH_B_1"));
+    try std.testing.expect(!grid.contains("cancelled"));
+    try sess.send("\x1b[6;5~");
+    try gridWaitFor(&sess, &grid, "FINISH_B_1", 4000);
+    try std.testing.expect(!grid.contains("FINISH_A_1"));
+    try sess.send("\x17h");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent workflow: auto reads run without focus stealing; writes still need review and new threads default manual" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "AUTO_WORKFLOW_BODY\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    const mock = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+    defer a.free(mock);
+    const read_args = try aiTerminalArgs(a, "pwd", 4000);
+    defer a.free(read_args);
+    const read = try aiToolCallsSse(a, &.{.{ .id = "read1", .name = "terminal", .args = read_args }});
+    defer a.free(read);
+    try aiWriteFile(io, root, "stream-1.sse", read);
+    const followup = try aiTextSse(a, "READ_FOLLOWUP_DONE");
+    defer a.free(followup);
+    try aiWriteFile(io, root, "stream-2.sse", followup);
+    const write_args = try aiTerminalArgs(a, "printf overwritten > source.txt", 4000);
+    defer a.free(write_args);
+    const write = try aiToolCallsSse(a, &.{.{ .id = "write1", .name = "terminal", .args = write_args }});
+    defer a.free(write);
+    try aiWriteFile(io, root, "stream-3.sse", write);
+    try aiWriteFile(io, root, "stream-4.sse", followup);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" a/auto\r");
+    try gridWaitFor(&sess, &grid, "approvals: auto", 4000);
+    try sess.send("read current directory\r");
+    try gridWaitFor(&sess, &grid, "READ_FOLLOWUP_DONE", 6000);
+    try gridWaitFor(&sess, &grid, "complete", 4000);
+    try std.testing.expect(!grid.contains("[a] allow"));
+    try sess.send("DRAFT_AFTER_AUTO");
+    try gridWaitFor(&sess, &grid, "DRAFT_AFTER_AUTO", 4000); // still prompt, no forced Terminal tab
+    try sess.send("\x0echeck manual default\r");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 4000);
+    try gridWaitFor(&sess, &grid, "terminal · approval required", 6000);
+    try gridWaitFor(&sess, &grid, "[a] allow", 4000);
+    try sess.send("r");
+    try gridWaitFor(&sess, &grid, "terminal · rejected", 4000);
+    try sess.send("c");
+    try gridWaitFor(&sess, &grid, "READ_FOLLOWUP_DONE", 6000);
+    try sess.send("\x1b[5;5~");
+    try gridWaitFor(&sess, &grid, "DRAFT_AFTER_AUTO", 4000);
+    for (0..16) |_| try sess.send("\x7f");
+    try sess.send("please overwrite\r");
+    try gridWaitFor(&sess, &grid, "terminal · approval required", 6000);
+    try gridWaitFor(&sess, &grid, "printf overwritten > source.txt", 4000);
+    const before = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(before);
+    try std.testing.expectEqualStrings("AUTO_WORKFLOW_BODY\n", before);
+    try sess.send("r");
+    try gridWaitFor(&sess, &grid, "terminal · rejected", 4000);
+    const after = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    // /manual is local even after an automatic task; no provider call.
+    try sess.send("\x1b[5;5~\x1b[6;5~/manual\r");
+    try gridWaitFor(&sess, &grid, "approvals: manual", 4000);
+    try sess.send("\x17h");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent workflow: ACP auto read permits once; writes and disguised reads require an explained decision" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "permission-read", "permission-write", "permission-disguised", "permission", "permission-missing-input", "permission-top-command" }) |mode| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "source.txt", "ACP_APPROVAL_BODY\n");
+        const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        var script_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        const script_len = try std.Io.Dir.cwd().realPathFile(io, "test/fixtures/acp_agent.py", &script_buf);
+        const argv = try std.json.Stringify.valueAlloc(a, &[_][]const u8{ "python3", script_buf[0..script_len], mode }, .{});
+        defer a.free(argv);
+        const command = try std.fmt.allocPrint(a, "/agent acp {s}\r", .{argv});
+        defer a.free(command);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{env}, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(" a");
+        try sess.send(command);
+        try gridWaitFor(&sess, &grid, "agent: acp", 4000);
+        try sess.send("/auto\r");
+        try gridWaitFor(&sess, &grid, "approvals: auto", 4000);
+        try sess.send("run\r");
+        const read = std.mem.eql(u8, mode, "permission-read");
+        if (!read) {
+            try gridWaitFor(&sess, &grid, "ACP permission", 5000);
+            try gridWaitFor(&sess, &grid, "Workspace:", 4000);
+            if (!std.mem.eql(u8, mode, "permission") and !std.mem.eql(u8, mode, "permission-missing-input")) try gridWaitFor(&sess, &grid, "rm source.txt", 4000);
+            try std.testing.expect(!grid.contains("PERMISSION_yes"));
+            // a/r must not swallow letters inside a slash command.
+            try sess.send("/manual\r");
+            try gridWaitFor(&sess, &grid, "approvals: manual", 4000);
+            try std.testing.expect(!grid.contains("PERMISSION_yes"));
+            try sess.send("\x1b[17~r");
+        }
+        try gridWaitFor(&sess, &grid, if (read) "PERMISSION_yes" else "PERMISSION_no", 5000);
+        try gridWaitFor(&sess, &grid, "ACP_REPLY_1", 5000);
+        const text = try aiReadFile(io, a, root, "source.txt");
+        defer a.free(text);
+        try std.testing.expectEqualStrings("ACP_APPROVAL_BODY\n", text);
+        try sess.send("\x17h");
+        try gridSettle(&sess, &grid, 80, 1000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "agent workflow: per-thread terminal jobs overlap; completion and cancellation stay with their owner" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |cancel_a| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "source.txt", "TERMINAL_PARALLEL_BODY\n");
+        const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+        defer a.free(home);
+        const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+        defer a.free(env);
+        const mock = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+        defer a.free(mock);
+        const args_a = try aiTerminalArgs(a, "printf READY > A-ready; while [ ! -e release-A ]; do sleep 0.02; done; printf DONE > A-done; printf OWNER_A_RESULT", 10000);
+        defer a.free(args_a);
+        const call_a = try aiToolCallsSse(a, &.{.{ .id = "A", .name = "terminal", .args = args_a }});
+        defer a.free(call_a);
+        try aiWriteFile(io, root, "stream-1.sse", call_a);
+        const followup = try aiTextSse(a, "OWNER_FOLLOWUP_DONE");
+        defer a.free(followup);
+        try aiWriteFile(io, root, "stream-2.sse", followup);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock }, 30, 120, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, 120);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(" astart A\r");
+        try gridWaitFor(&sess, &grid, "[a] allow", 6000);
+        // Keep A pending while B obtains a distinct approval slot.
+        try sess.send("\x0e");
+        try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 4000);
+        const args_b = try aiTerminalArgs(a, "printf READY > B-ready; while [ ! -e release-B ]; do sleep 0.02; done; printf DONE > B-done; printf OWNER_B_RESULT", 10000);
+        defer a.free(args_b);
+        const call_b = try aiToolCallsSse(a, &.{.{ .id = "B", .name = "terminal", .args = args_b }});
+        defer a.free(call_b);
+        try aiWriteFile(io, root, "next.sse", call_b);
+        const next = try std.fmt.allocPrint(a, "{s}/next.sse", .{root});
+        defer a.free(next);
+        const target = try std.fmt.allocPrint(a, "{s}/stream-1.sse", .{root});
+        defer a.free(target);
+        try std.Io.Dir.renameAbsolute(next, target, io);
+        try sess.send("start B\r");
+        try gridWaitFor(&sess, &grid, "B-ready", 6000); // displayed command is B's, still not executed
+        try gridWaitFor(&sess, &grid, "[a] allow", 4000);
+        try std.testing.expect(!grid.contains("another terminal command"));
+        try sess.send("a");
+        try waitBarrierMarker(io, a, root, "B-ready", 5000);
+        try sess.send("\x1b[5;5~\tr");
+        try gridWaitFor(&sess, &grid, "A-ready", 4000);
+        try gridWaitFor(&sess, &grid, "[a] allow", 4000);
+        try sess.send("a");
+        try waitBarrierMarker(io, a, root, "A-ready", 5000);
+        // Both real process groups are now blocked at independent barriers.
+        try aiWriteFile(io, root, "release-B", "go");
+        try waitBarrierMarker(io, a, root, "B-done", 5000);
+        try sess.send("\x1b[6;5~\tr");
+        try gridWaitFor(&sess, &grid, "OWNER_B_RESULT", 5000);
+        try std.testing.expect(!grid.contains("OWNER_A_RESULT"));
+        try sess.send("\x1b[5;5~\tr");
+        try gridWaitFor(&sess, &grid, "terminal · running", 4000);
+        if (cancel_a) {
+            try sess.send("\x03");
+            try gridWaitFor(&sess, &grid, "cancelled · command stopped", 4000);
+        }
+        try aiWriteFile(io, root, "release-A", "go");
+        if (cancel_a) {
+            // A was cancelled before release. B's completed result survives.
+            try sess.send("\x1b[6;5~\tr");
+            try gridWaitFor(&sess, &grid, "OWNER_B_RESULT", 5000);
+            try gridSettle(&sess, &grid, 150, 1200);
+            const late = try std.fmt.allocPrint(a, "{s}/A-done", .{root});
+            defer a.free(late);
+            try std.testing.expect(!pathExists(io, late));
+            try std.testing.expect(!grid.contains("OWNER_A_RESULT"));
+        } else {
+            try waitBarrierMarker(io, a, root, "A-done", 5000);
+            try gridWaitFor(&sess, &grid, "OWNER_A_RESULT", 5000);
+            try std.testing.expect(!grid.contains("OWNER_B_RESULT"));
+            try std.testing.expect(!grid.contains("cancelled"));
+        }
+        try sess.send("\x17h");
+        try gridSettle(&sess, &grid, 80, 1000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+}
+
+test "agent workflow: ACP pending approval and auto trust do not cross threads" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "ACP_INDEPENDENT_APPROVAL_BODY\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    var script_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const script_len = try std.Io.Dir.cwd().realPathFile(io, "test/fixtures/acp_agent.py", &script_buf);
+    const argv = try std.json.Stringify.valueAlloc(a, &[_][]const u8{ "python3", script_buf[0..script_len], "permission-read" }, .{});
+    defer a.free(argv);
+    const backend = try std.fmt.allocPrint(a, "OZ_ACP_COMMAND={s}", .{argv});
+    defer a.free(backend);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, backend }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" aread A\r");
+    try gridWaitFor(&sess, &grid, "ACP permission", 5000);
+    try sess.send("\x0e/auto\r");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 4000);
+    try gridWaitFor(&sess, &grid, "approvals: auto", 4000);
+    try sess.send("read B\r");
+    try gridWaitFor(&sess, &grid, "PERMISSION_yes", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try sess.send("\x1b[5;5~");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 1", 4000);
+    try gridWaitFor(&sess, &grid, "ACP permission", 4000);
+    try std.testing.expect(!grid.contains("PERMISSION_yes"));
+    try sess.send("\x1b[17~r");
+    try gridWaitFor(&sess, &grid, "PERMISSION_no", 5000);
+    try gridWaitFor(&sess, &grid, "complete", 5000);
+    try sess.send("\x1b[6;5~");
+    try gridWaitRowContains(&sess, &grid, aiWorkboxHeaderRow(&grid), "thread 2", 4000);
+    try gridWaitFor(&sess, &grid, "PERMISSION_yes", 4000);
+    try std.testing.expect(!grid.contains("PERMISSION_no"));
+    try sess.send("\x17h");
+    try gridSettle(&sess, &grid, 80, 1000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "agent workflow: native file edits always require review in auto mode" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root, "source.txt", "AUTO_EDIT_ORIGINAL\n");
+    const home = try backgroundTestHome(io, a, root, "kanagawa-wave");
+    defer a.free(home);
+    const env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    defer a.free(env);
+    const mock = try std.fmt.allocPrint(a, "OZ_AI_MOCK_DIR={s}", .{root});
+    defer a.free(mock);
+    const call = try aiToolCallsSse(a, &.{.{ .id = "edit1", .name = "edit_file", .args = "{\"path\":\"source.txt\",\"old_string\":\"AUTO_EDIT_ORIGINAL\",\"new_string\":\"AUTO_EDIT_OVERWRITE\"}" }});
+    defer a.free(call);
+    try aiWriteFile(io, root, "stream-1.sse", call);
+    const followup = try aiTextSse(a, "EDIT_AWAITS_REVIEW");
+    defer a.free(followup);
+    try aiWriteFile(io, root, "stream-2.sse", followup);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "source.txt" }, &.{ env, mock }, 30, 120, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 30, 120);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+    try sess.send(" a/auto\r");
+    try gridWaitFor(&sess, &grid, "approvals: auto", 4000);
+    try sess.send("change file\r");
+    try gridWaitFor(&sess, &grid, "[a] approve", 6000);
+    const before = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(before);
+    try std.testing.expectEqualStrings("AUTO_EDIT_ORIGINAL\n", before);
+    try sess.send("r");
+    try gridWaitFor(&sess, &grid, "rejected", 4000);
+    try sess.send("\x17h:w\r");
+    try gridWaitFor(&sess, &grid, "written:", 4000);
+    const after = try aiReadFile(io, a, root, "source.txt");
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after); // buffer wasn't silently edited either
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+// Independent nvim -u NONE text-operation expectations, expanded from #13/#17.
+// The saved-byte oracle intentionally does not infer a caret from ANSI writes.
+test "history audit: Unicode replacement counted till and multiline objects match independent Vim output" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const Case = struct { issue: u32, label: []const u8, suffix: []const u8, text: []const u8, keys: []const u8, want: []const u8 };
+    var cases = try std.json.parseFromSlice([]Case, a, @embedFile("fixtures/history_text_cases.json"), .{});
+    defer cases.deinit();
+    for (cases.value) |c| try erEditorFileCase(io, a, c.label, c.suffix, c.text, c.keys, c.want);
+}
+
+test "history audit: quote pairing and interrupted key captures retain literal text" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const Case = struct { label: []const u8, text: []const u8, keys: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .label = "first apostrophe at an empty gap pairs", .text = "\n", .keys = "i'", .want = "''\n" },
+        .{ .label = "Kitty replacement keeps associated combining text", .text = "ab\n", .keys = "r\x1b[101;1;101:769u", .want = "e\xcc\x81b\n" },
+        .{ .label = "replace complete emoji ZWJ source", .text = "👩‍💻x\n", .keys = "rX", .want = "Xx\n" },
+        .{ .label = "skip exactly one paired closer", .text = "\"\"tail\n", .keys = "li\"X", .want = "\"\"Xtail\n" },
+        .{ .label = "Unicode punctuation closes once", .text = "中。\n", .keys = "A\"\"", .want = "中。\"\"\n" },
+        .{ .label = "jk interrupted inside paired quotes", .text = "\n", .keys = "i\"j\x1b[Ck", .want = "\"j\"k\n" },
+        .{ .label = "jk deletion before k preserves old j", .text = "ajj\n", .keys = "Aj\x7fk", .want = "ajjk\n" },
+        .{ .label = "bracketed paste breaks jk recognition", .text = "ajj\n", .keys = "Aj\x1b[200~X\x1b[201~k", .want = "ajjjXk\n" },
+    };
+    for (cases) |c| try erEditorFileCase(io, a, c.label, ".txt", c.text, c.keys, c.want);
+}
+
+test "history audit: Unicode buffer views survive dirty reuse through both split destinations" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]u16{ 40, 120 }) |cols| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        try writeTestFile(io, root, "a.txt", "A0\nA1\n中🙂A2\nA3\n");
+        try writeTestFile(io, root, "b.txt", "B0\n");
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "a.txt" }, &.{}, 26, cols, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 26, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send("jj0ll:vs b.txt\r");
+        try gridWaitFor(&sess, &grid, "B0", 4000);
+        try sess.send("rR");
+        try gridWaitFor(&sess, &grid, "R0", 4000);
+        try sess.send(":e a.txt\rrX");
+        try gridWaitFor(&sess, &grid, "中🙂X2", 4000);
+        try sess.send("\x17h:e b.txt\r");
+        try gridWaitFor(&sess, &grid, "R0", 4000);
+        try sess.send(":bp\rrL");
+        try gridWaitFor(&sess, &grid, "中🙂L2", 4000);
+        try sess.send(":w\r:e b.txt\r:w\r");
+        try gridWaitFor(&sess, &grid, "written:", 4000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+        const first = try aiReadFile(io, a, root, "a.txt");
+        defer a.free(first);
+        const second = try aiReadFile(io, a, root, "b.txt");
+        defer a.free(second);
+        try std.testing.expectEqualStrings("A0\nA1\n中🙂L2\nA3\n", first);
+        try std.testing.expectEqualStrings("R0\n", second);
+    }
+}
+
+test "history audit: quoted path directories and hidden names keep delimiters and exact bytes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |directory| {
+        var root_buf: [128]u8 = undefined;
+        const root = try aiMockDir(io, &root_buf);
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        const docs = try std.fs.path.join(a, &.{ root, "Docs" });
+        defer a.free(docs);
+        try std.Io.Dir.cwd().createDirPath(io, docs);
+        try writeTestFile(io, docs, "文 件.txt", "TARGET\n");
+        try writeTestFile(io, root, ".hidden目标", "HIDDEN\n");
+        try writeTestFile(io, root, "editor.md", "\n");
+        const home = try std.fmt.allocPrint(a, "HOME={s}", .{root});
+        defer a.free(home);
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "editor.md" }, &.{home}, 26, 80, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 26, 80);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 8000);
+        try sess.send(if (directory) "i`~/Do" else "i`~/.hid");
+        try gridWaitFor(&sess, &grid, if (directory) "Docs/" else ".hidden目标", 5000);
+        try sess.send("\r");
+        if (directory) {
+            try gridWaitFor(&sess, &grid, "文 件.txt", 5000);
+            try sess.send("\r");
+        }
+        try sess.send("\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const text = try aiReadFile(io, a, root, "editor.md");
+        defer a.free(text);
+        try std.testing.expectEqualStrings(if (directory) "`~/Docs/文 件.txt`\n" else "`~/.hidden目标`\n", text);
+    }
+}
+
+test "history audit: inlay indentation remains virtual during Unicode edits and undo in narrow panes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const source = "fn hints() void {\n    call(\n        u8,\n        expected_value,\n\t\tactual_value,\n    );\n    mid_value,\n    zero_value,\n    pair_value,\n    \"中文😀\", next_value,\n}\n";
+    const want = "fn hints() void {\n    call(\n        Z8,\n        expected_value,\n\t\tQctual_value,\n    );\n    mid_value,\n    zero_value,\n    pair_value,\n    \"X文😀\", next_value,\n}\n";
+    for ([_]u16{ 40, 120 }) |cols| {
+        var path_buf: [192:0]u8 = undefined;
+        const path = try erFixture(io, &path_buf, ".zig", source);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const oz = try erAbs(io, a, oz_exe_path);
+        defer a.free(oz);
+        const mock = try erAbs(io, a, "zig-out/bin/mock_lsp");
+        defer a.free(mock);
+        const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+        defer a.free(env);
+        var sess = try Session.spawnEnvSize(io, &.{ oz, path }, &.{ env, "OZ_MOCK_SCRIPT=inlay_indent" }, 30, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 30, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "NEXT: ", 8000);
+        try sess.send("ggjj^rZjj^rQ");
+        try gridWaitFor(&sess, &grid, "Qctual_value", 4000);
+        try sess.send("u");
+        try gridWaitFor(&sess, &grid, "actual_value", 4000);
+        try sess.send("\x12");
+        try gridWaitFor(&sess, &grid, "Qctual_value", 4000);
+        try sess.send("gg9j^");
+        try gridWaitPosition(&sess, &grid, 10, 4, 4000);
+        try sess.send("l");
+        try gridWaitPosition(&sess, &grid, 10, 5, 4000);
+        try sess.send("rX");
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const text = try erRead(io, a, path);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(want, text);
+    }
+}
+
+test "large log: first frame then G, numeric jump, search and newline undo have exact line numbers" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var root_buf: [128]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "large.log" });
+    defer alloc.free(path);
+    const row = "ordinary log entry with enough columns for paged indexing\r\n";
+    var block: [1024 * row.len]u8 = undefined;
+    for (0..1024) |i| @memcpy(block[i * row.len ..][0..row.len], row);
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, "OPEN_HEAD\n");
+        for (0..64) |_| try file.writeStreamingAll(io, &block);
+        try file.writeStreamingAll(io, "MIDDLE_MATCH\r\n");
+        for (0..64) |_| try file.writeStreamingAll(io, &block);
+        try file.writeStreamingAll(io, "FINAL_TAIL");
+    }
+    var sess = try Session.spawnCwd(io, &.{ oz_exe_path, path }, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.init(alloc);
+    defer grid.deinit(alloc);
+    try gridWaitFor(&sess, &grid, "OPEN_HEAD", 8000);
+    // Inspect the real first status, even if the exact total arrived in a
+    // subsequent frame in the same PTY read.
+    const seen = sess.used;
+    try std.testing.expect(try sess.waitFor("line 1/…", 5000));
+    grid.feed(sess.out[seen..sess.used]);
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "FINAL_TAIL", 5000);
+    try gridWaitFor(&sess, &grid, "line 131075/131075", 5000);
+    try sess.send(":65538\r");
+    try gridWaitFor(&sess, &grid, "MIDDLE_MATCH", 5000);
+    try gridWaitPosition(&sess, &grid, 65538, 0, 5000);
+    try sess.send("gg");
+    try gridWaitPosition(&sess, &grid, 1, 0, 5000);
+    try sess.send("/MIDDLE_MATCH\r");
+    try gridWaitPosition(&sess, &grid, 65538, 0, 5000);
+    try sess.send("iNEW_LINE\r\x1b");
+    try gridWaitFor(&sess, &grid, "line 65539/131076", 5000);
+    try sess.send("G");
+    try gridWaitFor(&sess, &grid, "line 131076/131076", 5000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "/131075", 5000);
+    try sess.send(":999999999\r");
+    try gridWaitPosition(&sess, &grid, 131075, 0, 5000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+
+    // Opening via :e also completes the total without any navigation key.
+    var idle = try Session.spawnCwd(io, &.{oz_exe_path}, root);
+    defer idle.close();
+    defer killPid(idle.pid);
+    var idle_grid = try Grid.init(alloc);
+    defer idle_grid.deinit(alloc);
+    try gridWaitFor(&idle, &idle_grid, "终端文本编辑器", 8000);
+    try idle.send(":e large.log\r");
+    try gridWaitFor(&idle, &idle_grid, "line 1/131075", 8000);
+    try std.testing.expectEqual(@as(u32, 0), try idle.commandAndWaitExit(":q!\r"));
+}
+
+test "git: large tracked file drops a delayed dirty revision after undo and G" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, "/tmp/oz_git_large_gate_{d}", .{linux.getpid()});
+    defer a.free(root);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    try text.appendSlice(a, "INITIAL_HEAD\n");
+    // Unique rows ensure well-separated hunks have independent anchors.
+    var row: [128]u8 = undefined;
+    for (0..70000) |i| try text.appendSlice(a, try std.fmt.bufPrint(&row, "line {d} content to keep the tracked fixture above the window threshold\n", .{i}));
+    try text.appendSlice(a, "AT_THE_END");
+    try writeTestFile(io, root, "large.log", text.items);
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "add", "-f", "large.log" },
+        &.{ "git", "-c", "user.email=bench@localhost", "-c", "user.name=fixture", "-c", "commit.gpgsign=false", "commit", "-qm", "baseline" },
+    }) |cmd| a.free(try runCmdCapture(io, a, cmd, root));
+    const git = try runCmdCapture(io, a, &.{ "/bin/sh", "-c", "command -v git" }, root);
+    defer a.free(git);
+    const real = try std.fmt.allocPrint(a, "REAL_GIT={s}", .{std.mem.trim(u8, git, "\r\n")});
+    defer a.free(real);
+    const path = try std.fmt.allocPrint(a, "PATH={s}:/usr/bin:/bin", .{root});
+    defer a.free(path);
+    try writeTestFile(io, root, "git",
+        \\#!/bin/sh
+        \\if [ "$1 $2" = 'cat-file blob' ] && [ ! -e release ]; then
+        \\  : > reading
+        \\  while [ ! -e release ]; do sleep 0.02; done
+        \\fi
+        \\if [ "$1" = status ] && [ -e reading ] && [ ! -e release-next ]; then
+        \\  : > next-status
+        \\  while [ ! -e release-next ]; do sleep 0.02; done
+        \\fi
+        \\if [ "$1 $2" = 'cat-file blob' ]; then echo read >> blob-reads; fi
+        \\if [ "$1 $2" = 'diff --no-index' ]; then
+        \\  for arg do
+        \\    case "$arg" in /tmp/oz_git_*.tmp)
+        \\      if [ "$(wc -c < "$arg")" -gt 4096 ]; then touch oversized; fi ;;
+        \\    esac
+        \\  done
+        \\fi
+        \\exec "$REAL_GIT" "$@"
+        \\
+    );
+    a.free(try runCmdCapture(io, a, &.{ "chmod", "+x", "git" }, root));
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "large.log" }, &.{ real, path }, 24, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    defer writeTestFile(io, root, "release", "") catch {};
+    defer writeTestFile(io, root, "release-next", "") catch {};
+    var grid = try Grid.init(a);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "⎇ main", 10000);
+    try sess.send("iOLD_EDIT\x1b");
+    try std.testing.expect(try erWaitBarrier(io, root, "reading", 10000));
+    try sess.send("uG");
+    try gridWaitFor(&sess, &grid, "AT_THE_END", 5000);
+    try writeTestFile(io, root, "release", "");
+    try std.testing.expect(try erWaitBarrier(io, root, "next-status", 10000));
+    _ = try uiPump(&sess, &grid, 150);
+    try std.testing.expect(!grid.contains("~1"));
+    try writeTestFile(io, root, "release-next", "");
+    try sess.send("iTAIL_EDIT\x1b");
+    try gridWaitFor(&sess, &grid, "~1", 5000);
+    try gridWaitRowContains(&sess, &grid, grid.row, "▎", 5000);
+    try sess.send("ggiHEAD_EDIT\x1b");
+    try gridWaitFor(&sess, &grid, "~2", 5000);
+    try gridWaitRowContains(&sess, &grid, grid.row, "▎", 5000);
+    try sess.send("u");
+    try gridWaitFor(&sess, &grid, "~1", 5000);
+    try std.testing.expect(!rowContains(&grid, grid.row, "▎"));
+    try sess.send("u");
+    try gridWaitGone(&sess, &grid, "~1", 5000);
+    try std.testing.expect(!grid.contains("TAIL_EDIT"));
+    const reads = try runCmdCapture(io, a, &.{ "cat", "blob-reads" }, root);
+    defer a.free(reads);
+    try std.testing.expectEqualStrings("read", std.mem.trim(u8, reads, "\r\n"));
+    const oversize = try std.fs.path.join(a, &.{ root, "oversized" });
+    defer a.free(oversize);
+    try std.testing.expect(!pathExists(io, oversize));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
+}
+
+test "file diff: aligned hunks and literal paths outside Git" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128:0]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const left = "-old [a].txt";
+    const right = "new:2.txt";
+    var path_buf: [256]u8 = undefined;
+    const right_path = try bufPrintZ(&path_buf, "{s}/././././././././././././././././{s}", .{ root, right });
+    const block = "same\nsame\nsame\nsame\nsame\nsame\n";
+    const common = block ++ block ++ block;
+    const old_text = "HEAD\nALPHA-OLD\n" ++ common ++ "OMEGA-OLD\n";
+    const new_text = "HEAD\nALPHA-NEW\n" ++ common ++ "OMEGA-NEW\n";
+    try aiWriteFile(io, root, left, old_text);
+    try aiWriteFile(io, root, right, new_text);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "-d", "--", left, right_path }, null, 12, 90, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 12, 90);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "File diff", 5000);
+    try gridWaitFor(&sess, &grid, "ALPHA-NEW", 5000);
+    try std.testing.expect(grid.contains(left) and grid.contains(right));
+    const old = aiFindCell(&grid, "ALPHA-OLD") orelse return error.TestUnexpectedResult;
+    const new = aiFindCell(&grid, "ALPHA-NEW") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(old.row, new.row);
+    try std.testing.expect(old.col < new.col);
+    try std.testing.expect(!grid.contains("OMEGA-NEW"));
+
+    try sess.send("]c");
+    try gridWaitFor(&sess, &grid, "OMEGA-NEW", 5000);
+    try std.testing.expect(!grid.contains("ALPHA-NEW"));
+    try sess.send("[c");
+    try gridWaitFor(&sess, &grid, "ALPHA-NEW", 5000);
+    try sess.send("GO");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try gridWaitPosition(&sess, &grid, 21, 0, 5000);
+    try std.testing.expect(grid.contains("OMEGA-NEW"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+
+    const old_saved = try aiReadFile(io, a, root, left);
+    defer a.free(old_saved);
+    const new_saved = try aiReadFile(io, a, root, right);
+    defer a.free(new_saved);
+    try std.testing.expectEqualStrings(old_text, old_saved);
+    try std.testing.expectEqualStrings(new_text, new_saved);
+}
+
+test "file diff: narrow view and clear identical, missing, and binary results" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128:0]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "left.txt", "old line\n");
+    try aiWriteFile(io, root, "right.txt", "new line\n");
+    try aiWriteFile(io, root, "left.bin", "old\x00data");
+    try aiWriteFile(io, root, "right.bin", "new\x00data");
+    const cases = [_]struct { lhs: []const u8, rhs: []const u8, wait: []const u8 }{
+        .{ .lhs = "left.txt", .rhs = "right.txt", .wait = "new line" },
+        .{ .lhs = "left.txt", .rhs = "left.txt", .wait = "Files are identical" },
+        .{ .lhs = "left.txt", .rhs = "missing.txt", .wait = "Cannot read missing.txt" },
+        .{ .lhs = ".", .rhs = "right.txt", .wait = "Expected a regular file" },
+        .{ .lhs = "left.bin", .rhs = "right.bin", .wait = "Binary files" },
+    };
+    for (cases) |case| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "--diff", case.lhs, case.rhs }, null, 16, 54, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 16, 54);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, case.wait, 5000);
+        if (std.mem.eql(u8, case.rhs, "right.txt") and std.mem.eql(u8, case.lhs, "left.txt")) {
+            const old = aiFindCell(&grid, "old line") orelse return error.TestUnexpectedResult;
+            const new = aiFindCell(&grid, "new line") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(old.row + 1, new.row);
+        }
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit("q"));
+    }
+}
+
+test "file diff: invalid arguments report usage without a terminal" {
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ oz_exe_path, "-d", "one-file" },
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(1024),
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try std.testing.expect(std.mem.startsWith(u8, result.stderr, "Usage: oz -d"));
+}
+
+test "git review: navigate staged, unstaged and historical patches at 80 and 120 columns" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir_buf: [160]u8 = undefined;
+    const dir = try aiMockDir(io, &dir_buf);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const setup = try std.process.run(a, io, .{
+        .argv = &.{
+            "/bin/sh", "-ec",
+            \\git init -q -b main
+            \\git config user.name Review
+            \\git config user.email review@example.invalid
+            \\printf 'ROOT_A\n' > alpha.txt
+            \\printf 'ROOT_B\n' > beta.txt
+            \\git add alpha.txt beta.txt
+            \\git commit -qm Root
+            \\printf 'HISTORIC_A\n' > alpha.txt
+            \\printf 'HISTORIC_B\n' > beta.txt
+            \\git commit -qam 'Older review'
+            \\git rev-parse HEAD
+            \\printf 'NEWER_A\n' > alpha.txt
+            \\git commit -qam 'Latest review'
+            \\printf 'INDEX_ONLY_A\n' > alpha.txt
+            \\git add alpha.txt
+            \\printf 'WORKTREE_ONLY_A\n' > alpha.txt
+        },
+        .cwd = .{ .path = dir },
+    });
+    defer a.free(setup.stdout);
+    defer a.free(setup.stderr);
+    try std.testing.expect(setup.term == .exited and setup.term.exited == 0);
+    const older = std.mem.trimEnd(u8, setup.stdout, "\r\n");
+    try std.testing.expectEqual(@as(usize, 40), older.len);
+    const index = try runCmdCapture(io, a, &.{ "git", "diff", "--cached" }, dir);
+    defer a.free(index);
+    const worktree = try runCmdCapture(io, a, &.{ "git", "diff" }, dir);
+    defer a.free(worktree);
+    for ([_]u16{ 80, 120 }) |cols| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "beta.txt" }, null, 32, cols, dir);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 32, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "HISTORIC_B", 6000);
+        try sess.send(if (cols == 80) ":GitReview\r" else " gv");
+        try gridWaitFor(&sess, &grid, "Unstaged", 6000);
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, "INDEX_ONLY_A", 6000);
+        try std.testing.expect(grid.contains("NEWER_A") and !grid.contains("WORKTREE_ONLY_A"));
+        try sess.send("\x1b");
+        // The wide layout keeps the file list visible while the patch has focus.
+        try gridWaitFor(&sess, &grid, "Enter diff", 4000);
+        try sess.send("j\r");
+        try gridWaitFor(&sess, &grid, "WORKTREE_ONLY_A", 6000);
+        try std.testing.expect(grid.contains("INDEX_ONLY_A") and !grid.contains("NEWER_A"));
+        try sess.send("\t");
+        try gridWaitFor(&sess, &grid, "Latest review", 6000);
+        try sess.send("j\r");
+        try gridWaitFor(&sess, &grid, "HISTORIC_A", 6000);
+        try std.testing.expect(grid.contains(older) and grid.contains("ROOT_A"));
+        try std.testing.expect(!grid.contains("NEWER_A") and !grid.contains("WORKTREE_ONLY_A"));
+        try sess.send("J");
+        try gridWaitFor(&sess, &grid, "HISTORIC_B", 6000);
+        try std.testing.expect(grid.contains("ROOT_B"));
+        try sess.send("\x1b");
+        try gridWaitGone(&sess, &grid, "ROOT_B", 4000);
+        try sess.send("\r");
+        try gridWaitFor(&sess, &grid, older, 6000);
+        try sess.send("\t");
+        try gridWaitFor(&sess, &grid, "WORKTREE_ONLY_A", 6000);
+        try sess.send("o");
+        try gridWaitGone(&sess, &grid, "Git Review", 5000);
+        try gridWaitFor(&sess, &grid, "WORKTREE_ONLY_A", 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+    }
+    const index_after = try runCmdCapture(io, a, &.{ "git", "diff", "--cached" }, dir);
+    defer a.free(index_after);
+    const worktree_after = try runCmdCapture(io, a, &.{ "git", "diff" }, dir);
+    defer a.free(worktree_after);
+    try std.testing.expectEqualStrings(index, index_after);
+    try std.testing.expectEqualStrings(worktree, worktree_after);
+}
+
+test "git review: late repository result cannot replace a newly opened review" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [180]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    const setup = try std.process.run(a, io, .{
+        .argv = &.{
+            "/bin/sh", "-ec",
+            \\for r in first second; do
+            \\    git init -q "$r"
+            \\    echo "$r workspace" > "$r/file.txt"
+            \\    touch "$r/change-$r-only"
+            \\done
+        },
+        .cwd = .{ .path = root },
+    });
+    defer a.free(setup.stdout);
+    defer a.free(setup.stderr);
+    try std.testing.expect(setup.term == .exited and setup.term.exited == 0);
+    const real_git = try runCmdCapture(io, a, &.{ "/bin/sh", "-c", "command -v git" }, root);
+    defer a.free(real_git);
+    const real_env = try std.fmt.allocPrint(a, "OZ_REAL_GIT={s}", .{std.mem.trim(u8, real_git, "\n\r")});
+    defer a.free(real_env);
+    const path_env = try std.fmt.allocPrint(a, "PATH={s}:/usr/bin:/bin", .{root});
+    defer a.free(path_env);
+    try writeTestFile(io, root, "git",
+        \\#!/bin/sh
+        \\case "$PWD:$*" in
+        \\    */first:*for-each-ref*)
+        \\        : > ../started
+        \\        while [ ! -f ../release ]; do sleep 0.02; done
+        \\        ;;
+        \\esac
+        \\exec "$OZ_REAL_GIT" "$@"
+        \\
+    );
+    a.free(try runCmdCapture(io, a, &.{ "chmod", "+x", "git" }, root));
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "first/file.txt" }, &.{ path_env, real_env }, 26, 100, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    defer writeTestFile(io, root, "release", "") catch {};
+    var grid = try Grid.initSizedCols(a, 26, 100);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "first workspace", 5000);
+    try sess.send(":GitReview\r");
+    try std.testing.expect(try erWaitBarrier(io, root, "started", 6000));
+    try sess.send("q");
+    try gridWaitFor(&sess, &grid, "first workspace", 3000);
+    const open_second = try std.fmt.allocPrint(a, ":e {s}/second/file.txt\r", .{root});
+    defer a.free(open_second);
+    try sess.send(open_second);
+    try gridWaitFor(&sess, &grid, "second workspace", 4000);
+    try sess.send(":GitReview\r");
+    try gridWaitFor(&sess, &grid, "Git Review", 3000);
+    try writeTestFile(io, root, "release", "");
+    try gridWaitFor(&sess, &grid, "change-second-only", 8000);
+    try std.testing.expect(!grid.contains("change-first-only"));
+    try sess.send("q");
+    try gridWaitFor(&sess, &grid, "second workspace", 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "git review: named comparison jumps to the second committed hunk in the source editor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [180]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    const setup = try std.process.run(a, io, .{
+        .argv = &.{
+            "/bin/sh", "-ec",
+            \\git init -q -b main
+            \\git config user.name Review
+            \\git config user.email review@example.invalid
+            \\awk 'BEGIN {for(i=1;i<=32;i++) print "context " i}' > file.txt
+            \\git add file.txt
+            \\git commit -qm root
+            \\git checkout -qb base
+            \\echo side > side-only
+            \\git add side-only
+            \\git commit -qm divergent
+            \\git checkout -q main
+            \\sed -e '3s/.*/FIRST_COMMITTED/' -e '28s/.*/SECOND_COMMITTED/' file.txt > temp
+            \\mv temp file.txt
+            \\git commit -qam 'two distant hunks'
+            \\echo local > local-only
+        },
+        .cwd = .{ .path = root },
+    });
+    defer a.free(setup.stdout);
+    defer a.free(setup.stderr);
+    try std.testing.expect(setup.term == .exited and setup.term.exited == 0);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "file.txt" }, null, 28, 80, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 28, 80);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "FIRST_COMMITTED", 5000);
+    try sess.send(":GitReview\r");
+    try gridWaitFor(&sess, &grid, "local-only", 6000);
+    try sess.send("b");
+    try gridWaitFor(&sess, &grid, "Compare against", 4000);
+    try sess.send("j\r");
+    try gridWaitFor(&sess, &grid, "base (merge base", 6000);
+    try gridWaitFor(&sess, &grid, "file.txt", 4000);
+    try std.testing.expect(!grid.contains("local-only") and !grid.contains("side-only"));
+    try sess.send("\r");
+    try gridWaitFor(&sess, &grid, "FIRST_COMMITTED", 6000);
+    try sess.send("]o");
+    try gridWaitGone(&sess, &grid, "Git Review", 4000);
+    try gridWaitPosition(&sess, &grid, 28, 0, 4000);
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "yank and put: Y is a characterwise yank to EOL" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    try erEditorCase(io, a, "Y preserves the cursor and Unicode suffix", "a好🙂\nend\n", "lYp", "a好好🙂🙂\nend\n");
+    try erEditorCase(io, a, "Y on empty line clears a previous yank", "abc\r\n\r\nxyz", "YjYjp", "abc\r\n\r\nxyz");
+    try erEditorCase(io, a, "count includes the next line without its terminator", "abc\r\nxyz\r\nend", "l2YGP", "abc\r\nxyz\r\nbc\r\nxyzend");
+}
+
+test "yank and put: visual x deletes the rectangle into a block register" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const input = "a12z\nb34w\nc56v\n";
+    const cut = "ll\x16jjhx"; // right-to-left rectangle covering three rows
+    try erEditorCase(io, a, "cut all rows", input, cut, "az\nbw\ncv\n");
+    try erEditorCase(io, a, "put rectangular register back", input, cut ++ "P", input);
+    try erEditorCase(io, a, "undo is one edit", input, cut ++ "u", input);
+}
+
+test "yank and put: insert cursor tracks painted text after same-line y$ put with unordered hints" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const prefix = "\n\n\n\n\n\n\n\n";
+    const line = "        .packet_id = std.mem.readInt(u32, header[8..12], .little),";
+    const after = "\n        .packet_length = 0,\n";
+    const mock = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/mock_lsp", a);
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    for ([_]u16{ 72, 100 }) |cols| {
+        var name_buf: [192:0]u8 = undefined;
+        const path = try erFixture(io, &name_buf, ".zig", prefix ++ line ++ after);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{ env, "OZ_MOCK_SCRIPT=inlay_indent" }, 24, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send(":9\r0f=ly$p");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        // Normal p invalidates hints. Wait for the fresh response before entering Insert.
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send("i");
+        try gridWaitFor(&sess, &grid, "[INSERT]", 5000);
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("!");
+        try gridWaitPosition(&sess, &grid, 9, line.len + 1, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x1b[D");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x7f");
+        try gridWaitPosition(&sess, &grid, 9, line.len - 1, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try erRead(io, a, path);
+        defer a.free(saved);
+        try std.testing.expectEqualStrings(prefix ++ "        .packet_id =  std.mem.readInt(u32, header[8..12], .little!,std.mem.readInt(u32, header[8..12], .little)," ++ after, saved);
+    }
+}
+
 // ===========================================================================
 // Issue #10 design demo: opt-in unified editor+tabs focus frame.
 //
@@ -27417,11 +35112,11 @@ test "focus frame demo: flag off is byte-identical and paints no border" {
         try std.testing.expect(!g_off.contains(glyph));
     }
     try expectSameFrame(&g_plain, &g_off);
-    // Content origins are identical too: the default 12-line gutter is 3
-    // cells, the tab strip is row 0, and the first source row is row 2.
-    const plain_origin = aiCellIndexOf(&g_plain, 2, "L1 LINE") orelse return error.TestUnexpectedResult;
-    const off_origin = aiCellIndexOf(&g_off, 2, "L1 LINE") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 3), plain_origin);
+    // Content origins are identical too: the default 12-line gutter is 5
+    // cells, the tab strip is row 0, and the first source row is row 1.
+    const plain_origin = aiCellIndexOf(&g_plain, 1, "L1 LINE") orelse return error.TestUnexpectedResult;
+    const off_origin = aiCellIndexOf(&g_off, 1, "L1 LINE") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 5), plain_origin);
     try std.testing.expectEqual(plain_origin, off_origin);
 
     // A deterministic cursor move must emit the same bytes on both sessions:
@@ -27455,7 +35150,7 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
     var path_buf: [220:0]u8 = undefined;
     const path = try bufPrintZ(&path_buf, "{s}/plain.txt", .{root});
     const accent = packRgb(0xE6, 0xC3, 0x84); // kanagawa win_sep_active
-    const gutter: usize = 3; // digits(60) + separating space
+    const gutter: usize = 5; // digits(60) + three sign/padding cells
 
     inline for ([_]u16{ 90, 120, 160 }) |cols| {
         var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{"OZ_DEMO_FOCUS_FRAME=1"}, 30, cols, root);
@@ -27468,11 +35163,10 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try gridSettle(&sess, &grid, 200, 3000);
         try expectFocusFrameRing(&grid, 30, cols, 0, accent);
 
-        // The tab label row and the context row live INSIDE the frame; the
-        // source begins one row below them, one cell in from the border.
+        // The pane header lives inside the frame; the
+        // source begins one row below it, one cell in from the border.
         try std.testing.expect(rowContains(&grid, 1, "plain.txt"));
-        try std.testing.expect(rowContains(&grid, 2, "Ask agent"));
-        const l1_col = aiCellIndexOf(&grid, 3, "L1 LINE") orelse {
+        const l1_col = aiCellIndexOf(&grid, 2, "L1 LINE") orelse {
             std.debug.print("source missing at {d} cols\n", .{cols});
             grid.dump();
             return error.TestUnexpectedResult;
@@ -27482,7 +35176,7 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try std.testing.expect(rowContains(&grid, 29, "[NORMAL]"));
         // The reading surface ends above the bottom rule: the last content
         // row (27 here) is still source, row 28 is the rule.
-        try std.testing.expect(rowContains(&grid, 27, "L25 LINE"));
+        try std.testing.expect(rowContains(&grid, 27, "L26 LINE"));
         try std.testing.expect(!rowContains(&grid, 28, "LINE"));
 
         // Cursor geometry inside the inset surface: j moves to source line
@@ -27491,14 +35185,14 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try gridWaitFor(&sess, &grid, "line 2/60", 3000);
         try gridSettle(&sess, &grid, 150, 2000);
         try expectFocusFrameRing(&grid, 30, cols, 0, accent);
-        try std.testing.expect(grid.rowHasBg(4, packRgb(42, 42, 55)));
+        try std.testing.expect(grid.rowHasBg(3, packRgb(42, 42, 55)));
 
         // A vertical split is still ONE outer frame; the pane separator is
         // an internal boundary, and both panes keep source inside the ring.
         try sess.send(":vs\r");
         try gridSettle(&sess, &grid, 400, 4000);
         try expectFocusFrameRing(&grid, 30, cols, 0, accent);
-        const pane_hits = std.mem.count(u8, grid.rowText(3), "L1 LINE");
+        const pane_hits = std.mem.count(u8, grid.rowText(2), "L1 LINE");
         try std.testing.expectEqual(@as(usize, 2), pane_hits);
         try sess.send("j");
         try gridWaitFor(&sess, &grid, "line 3/60", 3000);
@@ -27507,8 +35201,7 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
     }
 
-    // Horizontal split stacks the tab layers. The content origin moves below
-    // BOTH label rows plus the context row, still inside the same ring.
+    // Horizontal splits keep a local header per pane inside the same ring.
     {
         var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, path }, &.{"OZ_DEMO_FOCUS_FRAME=1"}, 30, 120, root);
         defer sess.close();
@@ -27520,16 +35213,11 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try sess.send(":sp\r");
         try gridSettle(&sess, &grid, 400, 4000);
         try expectFocusFrameRing(&grid, 30, 120, 0, accent);
-        // Both tab layers are painted (band bg), but the same buffer is
-        // shown by both panes, so its tab appears EXACTLY once (focused
-        // pane wins) on one of the two label rows.
-        try std.testing.expect(grid.rowHasBg(1, packRgb(42, 42, 55)));
-        try std.testing.expect(grid.rowHasBg(2, packRgb(42, 42, 55)));
-        if (!rowContains(&grid, 1, "plain.txt")) {
-            try std.testing.expect(rowContains(&grid, 2, "plain.txt"));
-        }
-        try std.testing.expect(rowContains(&grid, 3, "Ask agent"));
-        try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 4, "L1 LINE").?);
+        // Each pane has its own header directly above its first source row.
+        // The duplicate buffer's single visible label belongs to the focused pane.
+        try std.testing.expect(rowContains(&grid, 1, "plain.txt") != rowContains(&grid, 15, "plain.txt"));
+        try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 2, "L1 LINE").?);
+        try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 16, "L1 LINE").?);
         // Content still reaches the row above the bottom rule in the lower
         // pane; the rule itself is not source.
         try std.testing.expect(rowContains(&grid, 27, "LINE"));
@@ -27554,11 +35242,10 @@ test "focus frame demo: one outer frame at 90/120/160 keeps content inside" {
         try gridWaitFor(&sess, &grid, "L1 LINE", 5000);
         try gridSettle(&sess, &grid, 150, 2000);
         inline for (.{ "╭", "╮", "╰", "╯" }) |glyph| try std.testing.expect(!grid.contains(glyph));
-        // Historical default geometry: label row 0, context row 1, source
-        // row 2 at the gutter, status row 11.
+        // Historical default geometry: label row 0, source
+        // row 1 at the gutter, status row 11.
         try std.testing.expect(rowContains(&grid, 0, "plain.txt"));
-        try std.testing.expect(rowContains(&grid, 1, "Ask agent"));
-        try std.testing.expectEqual(@as(usize, gutter), aiCellIndexOf(&grid, 2, "L1 LINE").?);
+        try std.testing.expectEqual(@as(usize, gutter), aiCellIndexOf(&grid, 1, "L1 LINE").?);
         try std.testing.expect(rowContains(&grid, 11, "[NORMAL]"));
         try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
     }
@@ -27604,12 +35291,12 @@ test "focus frame demo: hints, mouse targets and focus transitions use inset cel
     try expectFocusFrameRing(&grid, 30, 120, 0, accent);
 
     // A click well inside the pane must hit the SAME inset leaf rect the
-    // renderer uses: content row 3 is source line 1, so row 12 is line 10.
-    try mouseClickAt(&sess, 6, 12);
+    // renderer uses: content row 2 is source line 1, so row 11 is line 10.
+    try mouseClickAt(&sess, 6, 11);
     try gridWaitFor(&sess, &grid, "line 10/20", 4000);
     try gridSettle(&sess, &grid, 150, 2000);
     try expectFocusFrameRing(&grid, 30, 120, 0, accent);
-    try std.testing.expect(grid.rowHasBg(12, packRgb(42, 42, 55)));
+    try std.testing.expect(grid.rowHasBg(11, packRgb(42, 42, 55)));
 
     // Hint mode: labels ride the shifted targets and never overwrite the
     // reserved ring cells.
@@ -27638,6 +35325,7 @@ test "focus frame demo: hints, mouse targets and focus transitions use inset cel
     // before asserting the whole ring.
     try gridSettle(&sess, &grid, 150, 2000);
     try expectFocusFrameRing(&grid, 30, 120, nav_left, idle);
+    try std.testing.expect(rowContains(&grid, 0, "Files"));
     // The navigator columns are outside the ring: no frame glyph starts at
     // column 0 or in the gutter between navigator and editor.
     try std.testing.expect(!std.mem.startsWith(u8, frame.cellText(&grid, 0, 0), "─"));
@@ -27685,7 +35373,7 @@ test "focus frame demo: floating AI drawer covers the frame without moving conte
     var path_buf: [220:0]u8 = undefined;
     const path = try bufPrintZ(&path_buf, "{s}/plain.txt", .{root});
     const accent = packRgb(0xE6, 0xC3, 0x84);
-    const gutter: usize = 3;
+    const gutter: usize = 5;
     const cols: usize = 80;
     const rail_col: usize = aiRailCol(cols);
 
@@ -27698,7 +35386,7 @@ test "focus frame demo: floating AI drawer covers the frame without moving conte
     try gridWaitFor(&sess, &grid, "L1 LINE", 5000);
     try gridSettle(&sess, &grid, 200, 3000);
     try expectFocusFrameRing(&grid, 30, cols, 0, accent);
-    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 3, "L1 LINE").?);
+    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 2, "L1 LINE").?);
 
     // At 80 columns the rail is a drawer floating over the editor: it is
     // drawn AFTER the frame, so it covers the right rule/corners instead of
@@ -27712,7 +35400,7 @@ test "focus frame demo: floating AI drawer covers the frame without moving conte
     try std.testing.expect(!std.mem.startsWith(u8, frame.cellText(&grid, 0, cols - 1), "─"));
     // Drawer mode does not narrow the editor underneath, so the reading
     // origin is byte-identical to the pre-drawer frame.
-    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 3, "L1 LINE").?);
+    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 2, "L1 LINE").?);
 
     // Esc closes the narrow drawer and returns the keyboard to the editor:
     // the complete ring is back and content still starts at the same cell.
@@ -27721,7 +35409,7 @@ test "focus frame demo: floating AI drawer covers the frame without moving conte
     try gridWaitFor(&sess, &grid, "[NORMAL]", 4000);
     try gridSettle(&sess, &grid, 200, 3000);
     try expectFocusFrameRing(&grid, 30, cols, 0, accent);
-    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 3, "L1 LINE").?);
+    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 2, "L1 LINE").?);
     try sess.send("j");
     try gridWaitFor(&sess, &grid, "line 2/60", 3000);
     try gridSettle(&sess, &grid, 150, 2000);
@@ -27745,7 +35433,7 @@ test "focus frame demo: LSP inlay hints stay inside and do not shift cursor colu
     var path_buf: [220:0]u8 = undefined;
     const path = try bufPrintZ(&path_buf, "{s}/inlay.zig", .{root});
     const accent = packRgb(0xE6, 0xC3, 0x84);
-    const gutter: usize = 2; // digits(8) + separating space
+    const gutter: usize = 4; // digits(8) + three sign/padding cells
 
     var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{
         "OZ_DEMO_FOCUS_FRAME=1",
@@ -27762,8 +35450,8 @@ test "focus frame demo: LSP inlay hints stay inside and do not shift cursor colu
     try expectFocusFrameRing(&grid, 30, 120, 0, accent);
     // The hint label is spliced at source character 0, i.e. immediately
     // after the gutter inside the frame — never on the left rule.
-    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 3, ": v0").?);
-    try std.testing.expect(std.mem.startsWith(u8, frame.cellText(&grid, 3, 119), "│"));
+    try std.testing.expectEqual(@as(usize, 1 + gutter), aiCellIndexOf(&grid, 2, ": v0").?);
+    try std.testing.expect(std.mem.startsWith(u8, frame.cellText(&grid, 2, 119), "│"));
 
     // Inlay cells must not perturb logical cursor columns.
     try std.testing.expect(rowContains(&grid, 29, "line 1/8 col 0"));

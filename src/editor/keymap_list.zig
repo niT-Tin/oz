@@ -77,7 +77,8 @@ pub const entries: []const Entry = &.{
     .{ .keys = "d", .desc = "删除（操作符，接动作如 dw/dd）", .group = "编辑" },
     .{ .keys = "c", .desc = "修改（操作符，接动作如 cw/cc）", .group = "编辑" },
     .{ .keys = "y", .desc = "复制（操作符，接动作如 yw/yy）", .group = "编辑" },
-    .{ .keys = "x", .desc = "删除光标处字符", .group = "编辑" },
+    .{ .keys = "Y", .desc = "从光标复制到行尾（同 y$）", .group = "编辑" },
+    .{ .keys = "x", .desc = "删除光标处字符或可视选区", .group = "编辑" },
     .{ .keys = "X", .desc = "删除光标前字符", .group = "编辑" },
     .{ .keys = "D", .desc = "删除到行尾", .group = "编辑" },
     .{ .keys = "C", .desc = "修改到行尾", .group = "编辑" },
@@ -121,6 +122,8 @@ pub const entries: []const Entry = &.{
     .{ .keys = "n", .desc = "下一个搜索匹配", .group = "搜索" },
     .{ .keys = "N", .desc = "上一个搜索匹配", .group = "搜索" },
     .{ .keys = ":s", .desc = "行内替换 :s/模式/替换/g（:%s 全文件）", .group = "搜索" },
+    .{ .keys = "space h", .desc = "清除搜索高亮（:noh，保留 n/N）", .group = "搜索" },
+    .{ .keys = "Ctrl-r \"", .desc = "命令/搜索栏粘贴编辑器寄存器", .group = "搜索" },
     .{ .keys = ":noh", .desc = "清除搜索高亮", .group = "搜索" },
 
     // ---- Leader ----
@@ -150,10 +153,11 @@ pub const entries: []const Entry = &.{
 
     // ---- Git ----
     .{ .keys = "]c [c", .desc = "下一个 / 上一个 Git hunk", .group = "Git" },
-    .{ .keys = "space hs", .desc = "Stage 当前 hunk", .group = "Git" },
-    .{ .keys = "space hr", .desc = "Reset 当前 hunk", .group = "Git" },
-    .{ .keys = "space hp", .desc = "预览当前 hunk 的 diff", .group = "Git" },
+    .{ .keys = "space gs", .desc = "Stage 当前 hunk", .group = "Git" },
+    .{ .keys = "space gr", .desc = "Reset 当前 hunk", .group = "Git" },
+    .{ .keys = "space gp", .desc = "预览当前 hunk 的 diff", .group = "Git" },
     .{ .keys = "space tb", .desc = "行内 blame 开关", .group = "Git" },
+    .{ .keys = "space gv", .desc = "Git Review · 改动和提交历史 (:GitReview)", .group = "Git" },
     .{ .keys = "space lg", .desc = "内嵌浮动终端启动 lazygit", .group = "Git" },
 
     // ---- 内嵌终端 ----
@@ -161,9 +165,19 @@ pub const entries: []const Entry = &.{
     .{ .keys = "alt-w", .desc = "开关底部水平终端 (30% 高)", .group = "终端" },
     .{ .keys = "alt-e", .desc = "开关右侧垂直终端 (40% 宽)", .group = "终端" },
 
+    // ---- Agent ----
+    .{ .keys = "ctrl-pageup ctrl-pagedown", .desc = "Agent 内切换线程，后台任务继续运行", .group = "Agent" },
+    .{ .keys = "F6", .desc = "聚焦或切换待审批的 ACP 卡片", .group = "Agent" },
+    .{ .keys = "a A r Esc", .desc = "ACP 审批卡内允许一次、允许本回合、拒绝、离开", .group = "Agent" },
+    .{ .keys = "/auto /manual", .desc = "Agent 输入框：当前线程只读自动审批 / 手动审批", .group = "Agent" },
+    .{ .keys = "/agent /model /new /threads", .desc = "Agent 输入框：选择后端、模型、新建、浏览线程", .group = "Agent" },
+
     // ---- 窗口 ----
-    .{ .keys = "ctrl-w h l", .desc = "窗口焦点向左/右（有文件树时切换树焦点）", .group = "窗口" },
+    .{ .keys = "ctrl-w h l", .desc = "窗口焦点向左/右（左侧导航器 / 右侧 Agent 输入框）", .group = "窗口" },
     .{ .keys = "ctrl-w j k", .desc = "窗口焦点向下/上", .group = "窗口" },
+    .{ .keys = "ctrl-w a", .desc = "打开 Agent 线程列表；再按一次进入所选输入框", .group = "窗口" },
+    .{ .keys = "ctrl-w w", .desc = "进入已打开的 Agent 输入框 / 回编辑器；否则轮换窗口", .group = "窗口" },
+    .{ .keys = "ctrl-w A", .desc = "切换 Agent 专注布局", .group = "窗口" },
     .{ .keys = "ctrl-w < > =", .desc = "Agent 面板缩窄 / 加宽 / 恢复默认（也可拖动左边框）", .group = "窗口" },
     .{ .keys = "gt gT", .desc = "下一个/上一个标签页（Buffer）", .group = "窗口" },
 
