@@ -527,7 +527,7 @@ fn panePositionAt(self: *App, win_idx: usize, rect: mouse.Rect, col: u32, row: u
     // Match the renderer's hint filter: only this window's buffer hints are
     // spliced when they belong to the focused buffer's accepted response.
     if (!self.inlay_stale and self.inlay_buf == w.buf and self.inlay_hints.items.len > 0) {
-        const hs = try self.lineHints(a, target_line);
+        const hs = self.lineHints(target_line);
         for (hs) |hint| {
             try hint_at.append(a, hint.character);
             try hint_width.append(a, self.textWidth(win, hint.label));

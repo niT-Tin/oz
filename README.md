@@ -20,6 +20,8 @@ Files shows two Git status columns, index then worktree. `M.` means staged, `.M`
 
 Open Git Review with `Space g v` or `:GitReview`. Press `Tab` to switch between Changes and History, `Enter` to read a patch, and `o` to open the corresponding source line.
 
+Compare two files with `oz -d old.txt new.txt`. Git must be on PATH. The read-only diff works outside a repository and uses a unified view in narrow terminals. Use `[c` and `]c` to jump between hunks, `v` to switch layouts on a wide terminal, `o` or `O` to open the left or right source, and `q` to quit.
+
 ## Markdown diagrams and images
 
 Ghostty and Kitty can show local Markdown images and Mermaid diagrams. Run `npm install -g @mermaid-js/mermaid-cli`, then open a Markdown file with `oz notes.md`. oz finds `mmdc` on your PATH and previews complete `mermaid` fences in Normal mode. The source remains editable when rendering is unavailable. [Mermaid CLI](https://github.com/mermaid-js/mermaid-cli)

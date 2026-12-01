@@ -69,6 +69,7 @@ pub const normal: KeyMap = &.{
     act(.{ .codepoint = 'd' }, .delete),
     act(.{ .codepoint = 'c' }, .change),
     act(.{ .codepoint = 'y' }, .yank),
+    act(.{ .codepoint = 'Y' }, .yank_to_eol),
     act(.{ .codepoint = 'x' }, .delete_char),
     act(.{ .codepoint = 'X' }, .delete_char_before),
     act(.{ .codepoint = 'D' }, .delete_to_eol),

@@ -201,8 +201,8 @@ pub fn screenCellCol(self: *App, win: vaxis.Window, line: u32, byte_pos: u32) u3
     const ls = self.cur().pt.lineStart(line);
     const in_line = if (byte_pos >= ls) byte_pos - ls else 0;
     if (!self.inlay_stale and self.inlay_buf == self.current) {
-        for (self.inlay_hints.items) |hint| {
-            if (hint.line == line and hint.character <= in_line) {
+        for (self.lineHints(line)) |hint| {
+            if (hint.character <= in_line) {
                 col += self.textWidth(win, hint.label);
             }
         }
@@ -351,10 +351,9 @@ fn lineWrap(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line:
     var layout = wrap.Layout{ .width = @max(width, 1) };
     var result: ?wrap.Pos = null;
     var hint_i: usize = 0;
-    const hints = if (!self.inlay_stale and self.inlay_buf == buf_index) self.inlay_hints.items else &.{};
-    while (hint_i < hints.len and hints[hint_i].line < line) hint_i += 1;
+    const hints = if (!self.inlay_stale and self.inlay_buf == buf_index) self.lineHints(line) else &.{};
     const insert_eol = self.state.mode == .insert and buf_index == self.current and self.curCursor().* == end;
-    if ((hint_i == hints.len or hints[hint_i].line != line) and foldAt(buf, line) == null and plainAscii(&buf.pt, ls, end)) {
+    if (hints.len == 0 and foldAt(buf, line) == null and plainAscii(&buf.pt, ls, end)) {
         const col = @min(target orelse end, end) -| ls;
         const cw = layout.width;
         const cursor = wrap.Pos{ .row = col / cw, .col = col % cw };
@@ -363,7 +362,7 @@ fn lineWrap(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line:
     }
     var it = LineGraphemes{ .pt = &buf.pt, .pos = ls, .end = end };
     while (it.next()) |g| {
-        while (hint_i < hints.len and hints[hint_i].line == line and hints[hint_i].character <= g.start - ls) : (hint_i += 1)
+        while (hint_i < hints.len and hints[hint_i].character <= g.start - ls) : (hint_i += 1)
             addWrappedText(&layout, win, hints[hint_i].label);
         const is_tab = std.mem.eql(u8, g.bytes, "\t");
         const cells: u32 = if (is_tab) 1 else win.gwidth(g.bytes);
@@ -375,7 +374,7 @@ fn lineWrap(self: *App, win: vaxis.Window, buf: *Buffer, buf_index: usize, line:
             for (0..tab_width) |_| layout.add(1);
         } else layout.add(cells);
     }
-    while (hint_i < hints.len and hints[hint_i].line == line) : (hint_i += 1) addWrappedText(&layout, win, hints[hint_i].label);
+    while (hint_i < hints.len) : (hint_i += 1) addWrappedText(&layout, win, hints[hint_i].label);
     if (result == null) result = layout.cursor();
     if (foldAt(buf, line)) |f| {
         var mbuf: [24]u8 = undefined;
@@ -1288,7 +1287,7 @@ pub fn renderWindowLines(self: *App, a: std.mem.Allocator, rect: LeafRect, is_fo
         const line_hints = if (self.inlay_stale or self.inlay_buf != w.buf)
             &.{}
         else
-            try self.lineHints(a, line);
+            self.lineHints(line);
         var hint_i: usize = 0;
         // scope membership for this line: focused windows use the
         // animation spread range, others the full scope

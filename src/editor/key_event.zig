@@ -68,6 +68,7 @@ pub const ActionId = enum {
     delete, // d (operator)
     change, // c (operator)
     yank, // y (operator)
+    yank_to_eol, // Y (y$)
     delete_char, // x — delete the character under the cursor (= dl)
     delete_char_before, // X — delete the char before the cursor (= dh)
     delete_to_eol, // D — delete to end of line (= d$)

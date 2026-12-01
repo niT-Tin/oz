@@ -34660,6 +34660,100 @@ test "git: large tracked file drops a delayed dirty revision after undo and G" {
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q!\r"));
 }
 
+test "file diff: aligned hunks and literal paths outside Git" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128:0]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const left = "-old [a].txt";
+    const right = "new:2.txt";
+    var path_buf: [256]u8 = undefined;
+    const right_path = try bufPrintZ(&path_buf, "{s}/././././././././././././././././{s}", .{ root, right });
+    const block = "same\nsame\nsame\nsame\nsame\nsame\n";
+    const common = block ++ block ++ block;
+    const old_text = "HEAD\nALPHA-OLD\n" ++ common ++ "OMEGA-OLD\n";
+    const new_text = "HEAD\nALPHA-NEW\n" ++ common ++ "OMEGA-NEW\n";
+    try aiWriteFile(io, root, left, old_text);
+    try aiWriteFile(io, root, right, new_text);
+    var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "-d", "--", left, right_path }, null, 12, 90, root);
+    defer sess.close();
+    defer killPid(sess.pid);
+    var grid = try Grid.initSizedCols(a, 12, 90);
+    defer grid.deinit(a);
+    try gridWaitFor(&sess, &grid, "File diff", 5000);
+    try gridWaitFor(&sess, &grid, "ALPHA-NEW", 5000);
+    try std.testing.expect(grid.contains(left) and grid.contains(right));
+    const old = aiFindCell(&grid, "ALPHA-OLD") orelse return error.TestUnexpectedResult;
+    const new = aiFindCell(&grid, "ALPHA-NEW") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(old.row, new.row);
+    try std.testing.expect(old.col < new.col);
+    try std.testing.expect(!grid.contains("OMEGA-NEW"));
+
+    try sess.send("]c");
+    try gridWaitFor(&sess, &grid, "OMEGA-NEW", 5000);
+    try std.testing.expect(!grid.contains("ALPHA-NEW"));
+    try sess.send("[c");
+    try gridWaitFor(&sess, &grid, "ALPHA-NEW", 5000);
+    try sess.send("GO");
+    try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+    try gridWaitPosition(&sess, &grid, 21, 0, 5000);
+    try std.testing.expect(grid.contains("OMEGA-NEW"));
+    try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":q\r"));
+
+    const old_saved = try aiReadFile(io, a, root, left);
+    defer a.free(old_saved);
+    const new_saved = try aiReadFile(io, a, root, right);
+    defer a.free(new_saved);
+    try std.testing.expectEqualStrings(old_text, old_saved);
+    try std.testing.expectEqualStrings(new_text, new_saved);
+}
+
+test "file diff: narrow view and clear identical, missing, and binary results" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var root_buf: [128:0]u8 = undefined;
+    const root = try aiMockDir(io, &root_buf);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try aiWriteFile(io, root, "left.txt", "old line\n");
+    try aiWriteFile(io, root, "right.txt", "new line\n");
+    try aiWriteFile(io, root, "left.bin", "old\x00data");
+    try aiWriteFile(io, root, "right.bin", "new\x00data");
+    const cases = [_]struct { lhs: []const u8, rhs: []const u8, wait: []const u8 }{
+        .{ .lhs = "left.txt", .rhs = "right.txt", .wait = "new line" },
+        .{ .lhs = "left.txt", .rhs = "left.txt", .wait = "Files are identical" },
+        .{ .lhs = "left.txt", .rhs = "missing.txt", .wait = "Cannot read missing.txt" },
+        .{ .lhs = ".", .rhs = "right.txt", .wait = "Expected a regular file" },
+        .{ .lhs = "left.bin", .rhs = "right.bin", .wait = "Binary files" },
+    };
+    for (cases) |case| {
+        var sess = try Session.spawnEnvSizeCwd(io, &.{ oz_exe_path, "--diff", case.lhs, case.rhs }, null, 16, 54, root);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 16, 54);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, case.wait, 5000);
+        if (std.mem.eql(u8, case.rhs, "right.txt") and std.mem.eql(u8, case.lhs, "left.txt")) {
+            const old = aiFindCell(&grid, "old line") orelse return error.TestUnexpectedResult;
+            const new = aiFindCell(&grid, "new line") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(old.row + 1, new.row);
+        }
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit("q"));
+    }
+}
+
+test "file diff: invalid arguments report usage without a terminal" {
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ oz_exe_path, "-d", "one-file" },
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(1024),
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try std.testing.expect(std.mem.startsWith(u8, result.stderr, "Usage: oz -d"));
+}
+
 test "git review: navigate staged, unstaged and historical patches at 80 and 120 columns" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -34710,7 +34804,8 @@ test "git review: navigate staged, unstaged and historical patches at 80 and 120
         try gridWaitFor(&sess, &grid, "INDEX_ONLY_A", 6000);
         try std.testing.expect(grid.contains("NEWER_A") and !grid.contains("WORKTREE_ONLY_A"));
         try sess.send("\x1b");
-        try gridWaitFor(&sess, &grid, "Unstaged", 4000);
+        // The wide layout keeps the file list visible while the patch has focus.
+        try gridWaitFor(&sess, &grid, "Enter diff", 4000);
         try sess.send("j\r");
         try gridWaitFor(&sess, &grid, "WORKTREE_ONLY_A", 6000);
         try std.testing.expect(grid.contains("INDEX_ONLY_A") and !grid.contains("NEWER_A"));
@@ -34855,4 +34950,68 @@ test "git review: named comparison jumps to the second committed hunk in the sou
     try gridWaitGone(&sess, &grid, "Git Review", 4000);
     try gridWaitPosition(&sess, &grid, 28, 0, 4000);
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
+}
+
+test "yank and put: Y is a characterwise yank to EOL" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    try erEditorCase(io, a, "Y preserves the cursor and Unicode suffix", "a好🙂\nend\n", "lYp", "a好好🙂🙂\nend\n");
+    try erEditorCase(io, a, "Y on empty line clears a previous yank", "abc\r\n\r\nxyz", "YjYjp", "abc\r\n\r\nxyz");
+    try erEditorCase(io, a, "count includes the next line without its terminator", "abc\r\nxyz\r\nend", "l2YGP", "abc\r\nxyz\r\nbc\r\nxyzend");
+}
+
+test "yank and put: visual x deletes the rectangle into a block register" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const input = "a12z\nb34w\nc56v\n";
+    const cut = "ll\x16jjhx"; // right-to-left rectangle covering three rows
+    try erEditorCase(io, a, "cut all rows", input, cut, "az\nbw\ncv\n");
+    try erEditorCase(io, a, "put rectangular register back", input, cut ++ "P", input);
+    try erEditorCase(io, a, "undo is one edit", input, cut ++ "u", input);
+}
+
+test "yank and put: insert cursor tracks painted text after same-line y$ put with unordered hints" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const prefix = "\n\n\n\n\n\n\n\n";
+    const line = "        .packet_id = std.mem.readInt(u32, header[8..12], .little),";
+    const after = "\n        .packet_length = 0,\n";
+    const mock = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/mock_lsp", a);
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    for ([_]u16{ 72, 100 }) |cols| {
+        var name_buf: [192:0]u8 = undefined;
+        const path = try erFixture(io, &name_buf, ".zig", prefix ++ line ++ after);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{ env, "OZ_MOCK_SCRIPT=inlay_indent" }, 24, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send(":9\r0f=ly$p");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        // Normal p invalidates hints. Wait for the fresh response before entering Insert.
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send("i");
+        try gridWaitFor(&sess, &grid, "[INSERT]", 5000);
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("!");
+        try gridWaitPosition(&sess, &grid, 9, line.len + 1, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x1b[D");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x7f");
+        try gridWaitPosition(&sess, &grid, 9, line.len - 1, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try erRead(io, a, path);
+        defer a.free(saved);
+        try std.testing.expectEqualStrings(prefix ++ "        .packet_id =  std.mem.readInt(u32, header[8..12], .little!,std.mem.readInt(u32, header[8..12], .little)," ++ after, saved);
+    }
 }
