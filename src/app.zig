@@ -358,6 +358,12 @@ pub const App = struct {
     /// on the active block's header line. Default on; `OZ_NO_SCOPE_UNDERLINE=1`
     /// opts out without touching the guide-column scope highlight.
     scope_underline: bool = true,
+    /// Issue #10 DEMO seam: `OZ_DEMO_FOCUS_FRAME=1` draws one outer focus
+    /// frame around the buffer strip and every editor pane. Default off and
+    /// not adopted — this is evidence for the design decision, not a UI
+    /// change. When off every geometry helper below returns its historical
+    /// value, so the default frame stays byte-for-byte unchanged.
+    demo_focus_frame: bool = false,
     /// Theme when the theme picker opened — Esc restores it (no allocation;
     /// value copy, nothing to free in deinit).
     theme_saved: ?theme.Theme = null,
@@ -940,6 +946,24 @@ pub const App = struct {
         return &self.windows.items[self.current_win].cursor;
     }
 
+    /// Issue #10 demo: is the opt-in unified focus frame active? Off by
+    /// default; also silently off on terminals too small to pay for the
+    /// 1-row/2-column border without squeezing the reading surface.
+    ///
+    /// The 40-column boundary is EXCLUSIVE on purpose: 40 columns is the
+    /// existing compact-navigator fallback, and the demo must not make the
+    /// already-narrowest supported layout narrower. The same guard backs all
+    /// four insets, so layout, rendering and mouse targets switch together.
+    pub fn focusFrameActive(self: *App) bool {
+        if (!self.demo_focus_frame) return false;
+        const win = self.vx.window();
+        return win.width > 40 and win.height >= 10;
+    }
+
+    pub fn frameInset(self: *App) u32 {
+        return @intFromBool(self.focusFrameActive());
+    }
+
     /// The focused window's viewport top (first visible line).
     pub fn curViewTop(self: *App) *u32 {
         return &self.windows.items[self.current_win].view_top;
@@ -992,8 +1016,9 @@ pub const App = struct {
         const win = self.vx.window();
         const height: u32 = win.height;
         if (height <= status_row_count) return 1;
-        const content_rows = height - status_row_count - self.tabBarRows(arena.allocator());
-        const layout = self.layoutWindows(arena.allocator(), self.contentTop(arena.allocator()), content_rows, self.contentCol(), self.editorAreaWidth()) catch return content_rows;
+        const a = arena.allocator();
+        const content_rows = self.editorContentRows(a);
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return content_rows;
         for (layout.leaves) |leaf| {
             if (leaf.win == self.current_win) return leaf.height;
         }
@@ -1011,8 +1036,9 @@ pub const App = struct {
         const win = self.vx.window();
         const height: u32 = win.height;
         if (height <= status_row_count) return @max(win.width -| self.gutterWidthFor(count, win.width), 1);
-        const content_rows = height - status_row_count - self.tabBarRows(arena.allocator());
-        const layout = self.layoutWindows(arena.allocator(), self.contentTop(arena.allocator()), content_rows, self.contentCol(), self.editorAreaWidth()) catch return @max(self.editorAreaWidth() -| self.gutterWidthFor(count, self.editorAreaWidth()), 1);
+        const a = arena.allocator();
+        const content_rows = self.editorContentRows(a);
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return @max(self.editorAreaWidth() -| self.gutterWidthFor(count, self.editorAreaWidth()), 1);
         for (layout.leaves) |leaf| {
             if (leaf.win == self.current_win) return @max(leaf.width -| self.gutterWidthFor(count, leaf.width), 1);
         }
@@ -1557,8 +1583,8 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const content_rows = height - status_row_count - self.tabBarRows(a);
-        const layout = self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return null;
+        const content_rows = self.editorContentRows(a);
+        const layout = self.layoutWindows(a, self.editorContentTop(a), content_rows, self.contentCol(), self.editorAreaWidth()) catch return null;
         const leaves = layout.leaves;
         var cur_rect: ?LeafRect = null;
         for (leaves) |lr| {
@@ -1659,6 +1685,7 @@ pub const App = struct {
             .theme = theme.withItalics(theme.default, !std.mem.eql(u8, init.environ_map.get("OZ_NO_ITALIC") orelse "", "1")),
             .italics_enabled = !std.mem.eql(u8, init.environ_map.get("OZ_NO_ITALIC") orelse "", "1"),
             .scope_underline = !std.mem.eql(u8, init.environ_map.get("OZ_NO_SCOPE_UNDERLINE") orelse "", "1"),
+            .demo_focus_frame = std.mem.eql(u8, init.environ_map.get("OZ_DEMO_FOCUS_FRAME") orelse "", "1"),
             .vx = vx,
             .tty = tty,
             .tty_buffer = tty_buffer,
@@ -2257,6 +2284,9 @@ pub const App = struct {
     pub const AgentTerminalSession = app_agent_terminal.Session;
     // ---- render → src/app/render.zig ----
     pub const tabBarRows = @import("app/render.zig").tabBarRows;
+    pub const editorContentTop = @import("app/render.zig").editorContentTop;
+    pub const editorContentRows = @import("app/render.zig").editorContentRows;
+    pub const drawEditorFocusFrame = @import("app/render.zig").drawEditorFocusFrame;
     pub const contentTop = @import("app/render.zig").contentTop;
     pub const navigatorMode = @import("app/render.zig").navigatorMode;
     pub const contentCol = @import("app/render.zig").contentCol;

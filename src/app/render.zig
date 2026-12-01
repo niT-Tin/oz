@@ -64,9 +64,24 @@ pub fn tabBarRows(self: *App, a: std.mem.Allocator) u32 {
     return 0;
 }
 
-/// Start of the editor layout, including each pane's local header.
+/// Start of workspace surfaces below any global chrome.
 pub fn contentTop(self: *App, a: std.mem.Allocator) u32 {
     return self.tabBarRows(a);
+}
+
+/// The frame only insets the editor and its pane headers.
+pub fn editorContentTop(self: *App, a: std.mem.Allocator) u32 {
+    return self.contentTop(a) + self.frameInset();
+}
+
+/// Rows the editor panes may use: everything above the status band minus the
+/// buffer strip and the demo frame's bottom border. The one definition every
+/// layout/layout-dependent motion (H/M/L, zz/zt/zb, mouse pane targets) uses.
+pub fn editorContentRows(self: *App, a: std.mem.Allocator) u32 {
+    const height: u32 = self.vx.window().height;
+    const reserve = status_row_count + self.frameInset();
+    if (height <= reserve) return 0;
+    return height - reserve -| self.editorContentTop(a);
 }
 
 pub fn navigatorMode(self: *App) nav_tabs.Mode {
@@ -76,7 +91,7 @@ pub fn navigatorMode(self: *App) nav_tabs.Mode {
 
 pub fn contentCol(self: *App) u32 {
     // Agent-focus deliberately keeps the 7-cell icon rail at every width.
-    return nav_tabs.editorColForMode(self.filetree_active, self.navigatorMode());
+    return nav_tabs.editorColForMode(self.filetree_active, self.navigatorMode()) + self.frameInset();
 }
 
 /// Width of the editor's usable area after the navigator takes its column
@@ -84,7 +99,7 @@ pub fn contentCol(self: *App) u32 {
 /// which is the full span from column 0 to the rail) or a navigator-open
 /// pane would wrap text underneath the navigator/rail.
 pub fn editorAreaWidth(self: *App) u32 {
-    return self.aiEditorWidth() -| self.contentCol();
+    return self.aiEditorWidth() -| self.contentCol() -| self.frameInset();
 }
 
 /// First navigator body row below its single mode strip.
@@ -2664,6 +2679,74 @@ fn fillStripRow(win: vaxis.Window, row: u32, col: u32, width: u32, bg: vaxis.Col
     child.fill(.{ .style = .{ .bg = bg } });
 }
 
+/// Issue #10 demo: the single-cell outer frame around the editor surface —
+/// the buffer strip/context rows plus every pane — never the navigator, the
+/// global status band, or an independent floating window. The four insets
+/// were reserved by `focusFrameActive` before layout (contentTop /
+/// editorContentRows / contentCol / editorAreaWidth), so source, gutter,
+/// cursor, inlay hints and mouse pane targets cannot land on these cells.
+///
+/// Call this BEFORE every overlay (navigator peek/drawer, terminal, AI rail,
+/// completion/hover/picker) so a floating surface covers the frame instead
+/// of being enclosed by it. `win_sep_active` marks the editor owning the
+/// keyboard; `win_sep` marks idle (navigator / AI prompt / terminal focused).
+pub fn drawEditorFocusFrame(self: *App, win: vaxis.Window) void {
+    if (!self.focusFrameActive()) return;
+    const height: u32 = win.height;
+    if (height <= status_row_count) return;
+    const top: u32 = 0;
+    // Status band is the last row; the frame's bottom rule sits directly
+    // above it. With the demo inset this is the first cell the content gave
+    // up, not an overlay on top of a source row.
+    const bottom: u32 = height - status_row_count - self.frameInset();
+    const left: u32 = self.contentCol() -| self.frameInset();
+    // The reading surface is [contentCol, contentCol+editorAreaWidth); the
+    // right rule takes the first cell after it. With the demo side inset that
+    // column equals aiEditorWidth - 1, exactly the one column content gave up.
+    const right: u32 = self.contentCol() + self.editorAreaWidth();
+    if (right < left + 2 or right >= win.width or bottom < top + 2) return;
+    const style = chrome.panelBorderStyle(self.theme, self.editorOwnsKeys(), .{ .rgb = self.theme.bg });
+
+    win.writeCell(@intCast(left), @intCast(top), .{
+        .char = .{ .grapheme = "╭", .width = 1 },
+        .style = style,
+    });
+    win.writeCell(@intCast(right), @intCast(top), .{
+        .char = .{ .grapheme = "╮", .width = 1 },
+        .style = style,
+    });
+    win.writeCell(@intCast(left), @intCast(bottom), .{
+        .char = .{ .grapheme = "╰", .width = 1 },
+        .style = style,
+    });
+    win.writeCell(@intCast(right), @intCast(bottom), .{
+        .char = .{ .grapheme = "╯", .width = 1 },
+        .style = style,
+    });
+    var c: u32 = left + 1;
+    while (c < right) : (c += 1) {
+        win.writeCell(@intCast(c), @intCast(top), .{
+            .char = .{ .grapheme = "─", .width = 1 },
+            .style = style,
+        });
+        win.writeCell(@intCast(c), @intCast(bottom), .{
+            .char = .{ .grapheme = "─", .width = 1 },
+            .style = style,
+        });
+    }
+    var r: u32 = top + 1;
+    while (r < bottom) : (r += 1) {
+        win.writeCell(@intCast(left), @intCast(r), .{
+            .char = .{ .grapheme = "│", .width = 1 },
+            .style = style,
+        });
+        win.writeCell(@intCast(right), @intCast(r), .{
+            .char = .{ .grapheme = "│", .width = 1 },
+            .style = style,
+        });
+    }
+}
+
 const BufferTabKind = enum { plain, diff, note };
 
 /// Tab label: basename normally, parent/basename when two open buffers
@@ -3288,9 +3371,8 @@ pub fn render(self: *App) !void {
     // Content area rows: below the buffer labels/context, above the status
     // band. The strip's rows are real layout rows, so the cursor/viewport
     // math below can never paint into them.
-    const bar_rows = self.tabBarRows(a);
-    const content_top = bar_rows;
-    const content_rows = height - status_row_count - bar_rows;
+    const content_top = self.editorContentTop(a);
+    const content_rows = self.editorContentRows(a);
 
     // Clamp the focused window's cursor/viewport BEFORE any lineOf /
     // column math below: switching windows or buffers can leave a stale
@@ -3354,7 +3436,7 @@ pub fn render(self: *App) !void {
         const label_style: vaxis.Style = .{ .fg = .{ .rgb = t.fg }, .bg = .{ .rgb = t.bg } };
         // content area between the sidebar and the right edge
         const area_col: u32 = self.contentCol();
-        const area_w: u32 = self.aiEditorWidth() -| area_col;
+        const area_w: u32 = self.editorAreaWidth();
         // horizontal centering helper: the column that centers a `width`-cell
         // block inside the content area (never negative)
         const centerCol = struct {
@@ -3372,7 +3454,7 @@ pub fn render(self: *App) !void {
             "╚██████╔╝███████╗",
             " ╚═════╝ ╚══════╝",
         };
-        var row: u32 = self.contentTop(a) + 1;
+        var row: u32 = self.editorContentTop(a) + 1;
         for (logo) |line| {
             const lw: u32 = @intCast(line.len);
             const seg = [_]vaxis.Segment{.{ .text = line, .style = logo_style }};
@@ -3452,6 +3534,10 @@ pub fn render(self: *App) !void {
         };
         self.vx.screen.cursor_vis = true;
         self.vx.screen.cursor_shape = .block;
+        // Issue #10 demo: the editor+tabs frame is drawn before the
+        // filetree/terminal/rail overlays so they may cover it (the frame
+        // deliberately does not wrap floating surfaces).
+        self.drawEditorFocusFrame(win);
         // the dashboard returns before the window loop, so the file tree
         // (rendered after that loop) would never draw over it — draw it
         // here too, or <leader>e on the dashboard shows a stale screen
@@ -3484,7 +3570,7 @@ pub fn render(self: *App) !void {
 
     // split windows: every leaf gets a rectangle and renders its buffer;
     // the focused window carries syntax highlighting and the selection
-    const layout = try self.layoutWindows(a, self.contentTop(a), content_rows, self.contentCol(), self.editorAreaWidth());
+    const layout = try self.layoutWindows(a, content_top, content_rows, self.contentCol(), self.editorAreaWidth());
     const leaves = layout.leaves;
     var cur_rect: LeafRect = .{ .win = self.current_win, .row = 0, .col = 0, .height = 0, .width = 0 };
     for (leaves) |lr| {
@@ -3556,6 +3642,8 @@ pub fn render(self: *App) !void {
             if (segment_start) |start| self.addMouseSeparatorTarget(sep.row + start, sep.col, sep.len - start, false);
         }
     }
+
+    self.drawEditorFocusFrame(win);
 
     // multi-cursor word highlights (overlay)
     if (self.mc_active) {
