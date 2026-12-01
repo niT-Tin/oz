@@ -4,7 +4,7 @@
 
 [下载](https://github.com/niT-Tin/oz/releases/latest) · [官网](https://nit-tin.github.io/oz/?lang=zh) · [English](README.md)
 
-![oz 正在编辑自己的图表渲染代码，左侧已展开项目文件树](website/assets/editor.png)
+![oz 编辑 Zig 代码，左侧文件树显示 Git 状态](website/assets/editor.png)
 
 ## 打开第一个文件
 
@@ -21,5 +21,9 @@
 用 `Space g v` 或 `:GitReview` 打开 Git 审查。按 `Tab` 切换工作区变更和提交历史，`Enter` 查看差异，`o` 跳到源码对应行。
 
 用 `oz -d old.txt new.txt` 比较两个文件。需要 PATH 中有 Git，在仓库外也能使用。差异视图为只读，窄屏自动切换到单列。按 `[c`、`]c` 跳转差异块，宽屏可用 `v` 切换布局，`o`、`O` 分别打开左侧和右侧源文件，`q` 退出。
+
+## Markdown 图表和图片
+
+在 Ghostty 和 Kitty 里，oz 可以显示 Markdown 本地图片和 Mermaid 图表。运行 `npm install -g @mermaid-js/mermaid-cli` 安装渲染器，再用 `oz notes.md` 打开文件。oz 会从 PATH 自动查找 `mmdc`，在 Normal 模式下预览完整的 `mermaid` 代码块。渲染不可用时，源码仍可阅读和编辑。 [Mermaid CLI](https://github.com/mermaid-js/mermaid-cli)
 
 [接入 coding agent](https://nit-tin.github.io/oz/?lang=zh#agents) · [从源码构建](https://nit-tin.github.io/oz/?lang=zh#download) · [更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)
