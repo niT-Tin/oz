@@ -398,6 +398,14 @@ pub fn execOpMotion(self: *App, m: editor.OpMotion) !void {
     // for an inclusive motion, or enter Insert for a change with no target.
     const pt = &self.cur().pt;
     const from = self.curCursor().*;
+    if (m.motion == .line_end and m.op == .yank) {
+        // [count]y$ ends before the target line's terminator, including on
+        // empty and CRLF lines where there is no final glyph to include.
+        const line = pt.clampLine(pt.lineOf(from) +| (m.count -| 1));
+        const end = pt.lineStart(line) + pt.lineTextLen(line);
+        if (from >= end) return self.setRegister(end, end, false);
+        return self.applyOpRange(.yank, from, end, false, false);
+    }
     const target_pos = switch (m.motion) {
         .find, .find_back => editor.Motion.findTarget(pt, from, m.args.ch, if (m.motion == .find) 1 else -1, m.count) orelse return,
         .till, .till_back => editor.Motion.tillTarget(pt, from, m.args.ch, if (m.motion == .till) 1 else -1, m.count) orelse return,

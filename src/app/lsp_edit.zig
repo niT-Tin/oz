@@ -536,6 +536,13 @@ pub fn processInlay(self: *App) bool {
             continue;
         };
     }
+    // Servers can group hints by kind. Painting, wrapping and cursor placement
+    // all consume the same ordered slice; preserve server order at equal anchors.
+    std.mem.sort(app_mod.InlayHint, self.inlay_hints.items, {}, struct {
+        fn less(_: void, lhs: app_mod.InlayHint, rhs: app_mod.InlayHint) bool {
+            return lhs.line < rhs.line or (lhs.line == rhs.line and lhs.character < rhs.character);
+        }
+    }.less);
     return true;
 }
 

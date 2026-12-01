@@ -235,24 +235,18 @@ pub fn adjustInlayHintsDelete(self: *App, line: u32, col: u32, deleted: []const 
     self.inlay_hints.shrinkRetainingCapacity(write);
 }
 
-/// Inlay hints for one line, sorted by insertion column (ascending), as
-/// arena slices so they live for the frame. Hints with a character inside
-/// the line's text are kept at that column — the renderer splices them in.
-pub fn lineHints(self: *App, a: std.mem.Allocator, line: u32) ![]InlayHint {
-    // common fast path: no hints in the buffer at all — skip the
-    // ArrayList dance entirely (this is called once per rendered row)
-    if (self.inlay_hints.items.len == 0) return &.{};
-    var out = std.ArrayList(InlayHint).empty;
-    for (self.inlay_hints.items) |hint| {
-        if (hint.line != line) continue;
-        try out.append(a, hint);
-    }
-    std.mem.sort(InlayHint, out.items, {}, struct {
-        fn lt(_: void, x: InlayHint, y: InlayHint) bool {
-            return x.character < y.character;
+/// Borrow all hints on a line. processInlay orders them once per response,
+/// and edit adjustments preserve the relative order of surviving anchors.
+pub fn lineHints(self: *const App, line: u32) []const InlayHint {
+    const hints = self.inlay_hints.items;
+    const start = std.sort.lowerBound(InlayHint, hints, line, struct {
+        fn compare(target: u32, hint: InlayHint) std.math.Order {
+            return std.math.order(target, hint.line);
         }
-    }.lt);
-    return out.toOwnedSlice(a);
+    }.compare);
+    var end = start;
+    while (end < hints.len and hints[end].line == line) end += 1;
+    return hints[start..end];
 }
 
 /// Resolve `path` (possibly relative to the process cwd) into an absolute

@@ -861,9 +861,10 @@ fn buildIndentInlayResult(a: std.mem.Allocator) !std.json.Value {
         .{ .line = 4, .character = 2, .label = "actual: " },
         .{ .line = 6, .character = 2, .label = "MID: " },
         .{ .line = 7, .character = 0, .label = "ZERO: " },
+        // ZLS may return hints from a later line before earlier argument hints.
+        .{ .line = 9, .character = 12, .label = "NEXT: " },
         .{ .line = 8, .character = 4, .label = "AB: " },
         .{ .line = 8, .character = 4, .label = "CD: " },
-        .{ .line = 9, .character = 12, .label = "NEXT: " },
     };
     var items = std.json.Array.init(a);
     for (specs) |spec| {
