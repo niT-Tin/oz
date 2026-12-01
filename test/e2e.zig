@@ -34789,3 +34789,67 @@ test "git review: named comparison jumps to the second committed hunk in the sou
     try gridWaitPosition(&sess, &grid, 28, 0, 4000);
     try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":qa!\r"));
 }
+
+test "yank and put: Y is a characterwise yank to EOL" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    try erEditorCase(io, a, "Y preserves the cursor and Unicode suffix", "a好🙂\nend\n", "lYp", "a好好🙂🙂\nend\n");
+    try erEditorCase(io, a, "Y on empty line clears a previous yank", "abc\r\n\r\nxyz", "YjYjp", "abc\r\n\r\nxyz");
+    try erEditorCase(io, a, "count includes the next line without its terminator", "abc\r\nxyz\r\nend", "l2YGP", "abc\r\nxyz\r\nbc\r\nxyzend");
+}
+
+test "yank and put: visual x deletes the rectangle into a block register" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const input = "a12z\nb34w\nc56v\n";
+    const cut = "ll\x16jjhx"; // right-to-left rectangle covering three rows
+    try erEditorCase(io, a, "cut all rows", input, cut, "az\nbw\ncv\n");
+    try erEditorCase(io, a, "put rectangular register back", input, cut ++ "P", input);
+    try erEditorCase(io, a, "undo is one edit", input, cut ++ "u", input);
+}
+
+test "yank and put: insert cursor tracks painted text after same-line y$ put with unordered hints" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const prefix = "\n\n\n\n\n\n\n\n";
+    const line = "        .packet_id = std.mem.readInt(u32, header[8..12], .little),";
+    const after = "\n        .packet_length = 0,\n";
+    const mock = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/mock_lsp", a);
+    defer a.free(mock);
+    const env = try std.fmt.allocPrint(a, "OZ_LSP_CMD={s}", .{mock});
+    defer a.free(env);
+    for ([_]u16{ 72, 100 }) |cols| {
+        var name_buf: [192:0]u8 = undefined;
+        const path = try erFixture(io, &name_buf, ".zig", prefix ++ line ++ after);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var sess = try Session.spawnEnvSize(io, &.{ oz_exe_path, path }, &.{ env, "OZ_MOCK_SCRIPT=inlay_indent" }, 24, cols);
+        defer sess.close();
+        defer killPid(sess.pid);
+        var grid = try Grid.initSizedCols(a, 24, cols);
+        defer grid.deinit(a);
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send(":9\r0f=ly$p");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        // Normal p invalidates hints. Wait for the fresh response before entering Insert.
+        try gridWaitFor(&sess, &grid, "AB: CD:", 8000);
+        try sess.send("i");
+        try gridWaitFor(&sess, &grid, "[INSERT]", 5000);
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("!");
+        try gridWaitPosition(&sess, &grid, 9, line.len + 1, 5000);
+        try std.testing.expectEqualStrings(",", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x1b[D");
+        try gridWaitPosition(&sess, &grid, 9, line.len, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x7f");
+        try gridWaitPosition(&sess, &grid, 9, line.len - 1, 5000);
+        try std.testing.expectEqualStrings("!", frame.cellText(&grid, grid.row, grid.col));
+        try sess.send("\x03");
+        try gridWaitFor(&sess, &grid, "[NORMAL]", 5000);
+        try std.testing.expectEqual(@as(u32, 0), try sess.commandAndWaitExit(":wq\r"));
+        const saved = try erRead(io, a, path);
+        defer a.free(saved);
+        try std.testing.expectEqualStrings(prefix ++ "        .packet_id =  std.mem.readInt(u32, header[8..12], .little!,std.mem.readInt(u32, header[8..12], .little)," ++ after, saved);
+    }
+}

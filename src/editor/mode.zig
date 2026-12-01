@@ -845,6 +845,11 @@ fn dispatchNormal(state: *State, action: KeyEvent.ActionId) Result {
             emitMotion(state, reverseFind(last.motion), .{ .ch = last.ch })
         else
             .pending,
+        .yank_to_eol => blk: {
+            if (state.mode != .normal) break :blk .pending;
+            state.pending_op = .yank;
+            break :blk emitMotion(state, .line_end, .{});
+        },
         // operators → pending until a motion arrives
         .delete, .change, .yank => blk: {
             state.operator_count = takeCount(state);
@@ -1045,6 +1050,7 @@ fn handleVisual(state: *State, key: vaxis.Key, keymap: KeyEvent.KeyMap) Result {
     // d/c/y act directly on the selection (vim: no motion needed after them)
     if (state.pending_op == null) {
         if (KeyEvent.lookup(keymap, key)) |action| {
+            if (action == .delete_char) return emitAction(state, .delete);
             if (action == .delete or action == .change or action == .yank) {
                 return emitAction(state, action);
             }
